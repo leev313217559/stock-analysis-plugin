@@ -66,37 +66,217 @@ class HttpError extends Error {
 }
 
 
-const CONFIG_TEMPLATE = `# Stock analysis credentials — loaded by every tool process.
-# chmod 600 this file. Environment variables (launchctl/CI) still win.
+const CONFIG_TEMPLATE = `# ============================================================================
+# 股票分析插件配置（Stock Analysis Plugin Configuration）
+# 适用宿主：DeepSeek Harness（DSH，全称 DeepSeek Harness）
+# 配置文件：$DSH_HOME/stock-analysis.env
+# 默认路径：~/.dsh/stock-analysis.env
+#
+# 说明：
+#   - 仪表盘「设置」保存后，下一次工具调用生效，通常不需要重启 DSH。
+#   - 本文件只保存本机配置和密钥；不要提交到 Git，也不要发给别人。
+#   - 推荐权限：chmod 600（仅当前用户可读写）。设置页保存时会自动设为 600。
+#
+# 格式（Format）：
+#   - 每行一个 KEY=VALUE；KEY 只能包含字母、数字和下划线，且不能以数字开头。
+#   - 以 # 开头的整行是注释；空行忽略。
+#   - 不要在 KEY=VALUE 同一行写行尾注释；注释请单独占一行。
+#   - 可以写 export KEY=VALUE；export 前缀会被忽略。
+#   - VALUE 可以用一对单引号或双引号包裹；引号会被去掉。
+#   - 不支持 shell 变量展开、命令替换或多行值。
+#   - 同名 KEY 重复出现时，最后一个生效（会有警告）。
+#   - VALUE 为空的 KEY 会保存，但不会生效（会有警告）。
+#   - 未知 KEY 仍会保存，但会提示，因为可能是拼写错误。
+#   - 真实环境变量（shell、launchd、CI）优先于本文件；本文件不会覆盖它们。
+#   - 进程级环境变量 DSH_HOME、STOCK_ANALYSIS_ENV_FILE 不是本文件配置项；
+#     它们决定本文件所在位置。
+# ============================================================================
 
-# SEC EDGAR identity (required for 13F / Form 4)
-# SEC_USER_AGENT=StockAnalysisPlugin your@email
 
-# Search (pick one; Tavily needs a key, SearXNG is self-hosted)
+# ============================================================================
+# 1. SEC EDGAR 身份声明（需要访问美股 SEC 数据时必填）
+# ============================================================================
+# KEY：SEC_USER_AGENT
+# 含义：SEC EDGAR 要求的 User-Agent 身份声明，用于 13F、Form 4、8-K、10-K
+#       等美股公告和机构持仓查询。
+# 格式：产品名或公司名 + 一个空格 + 可联系邮箱。
+# 示例：StockAnalysisPlugin your@email.com
+# 用法：填真实可联系的身份；SEC 不接受空值，也不接受只有产品名没有邮箱的值。
+# 默认：留空则美股 SEC 公告/持仓相关工具返回不可用。
+# 缩写：SEC = U.S. Securities and Exchange Commission（美国证券交易委员会）
+#       EDGAR = Electronic Data Gathering, Analysis, and Retrieval system
+#               （SEC 的电子数据收集、分析和检索系统）
+# ============================================================================
+# SEC_USER_AGENT=StockAnalysisPlugin your@email.com
+
+
+# ============================================================================
+# 2. 新闻与公告搜索（Search）
+# ============================================================================
+# KEY：TAVILY_API_KEY
+# 含义：Tavily Search API 的密钥；Tavily 是面向 AI 的网页搜索服务。
+# 格式：Tavily 控制台生成的 API Key 字符串，通常以 tvly- 开头。
+# 示例：tvly-xxxxxxxxxxxxxxxx
+# 用法：配置后，新闻检索和综合情报可以使用 Tavily；不配置则不调用。
+# 默认：不启用；可改用 SEARXNG_BASE_URLS。
+# 缩写：API = Application Programming Interface（应用程序接口）
+# ============================================================================
 # TAVILY_API_KEY=
+
+# KEY：SEARXNG_BASE_URLS
+# 含义：SearXNG（自建元搜索引擎）的访问地址列表，用来替代或补充 Tavily。
+# 格式：一个或多个以英文逗号分隔的 http(s) URL，不要带多余空格。
+# 示例：http://127.0.0.1:8080
+#       或 http://host-a:8080,http://host-b:8080
+# 用法：必须是自己可访问的 SearXNG 实例；多个地址会轮换/降级使用。
+# 默认：不启用。
+# 缩写：URL = Uniform Resource Locator（统一资源定位符）
+#       SearXNG = 开源的元搜索引擎（self-hosted metasearch engine）
+# ============================================================================
 # SEARXNG_BASE_URLS=http://127.0.0.1:8080
 
-# Optional data providers
+
+# ============================================================================
+# 3. 行情与估值数据源（可选；不配置则只用免密钥源）
+# ============================================================================
+# KEY：ALPHAVANTAGE_API_KEY
+# 含义：Alpha Vantage 行情 API 密钥；用于美股等行情的可选备用源。
+# 格式：Alpha Vantage 控制台生成的 API Key 字符串。
+# 用法：配置后参与相应市场的行情/K 线降级链；没有密钥时自动跳过。
+# 默认：不启用。
+# ============================================================================
 # ALPHAVANTAGE_API_KEY=
+
+# KEY：FINNHUB_API_KEY
+# 含义：Finnhub 金融数据 API 密钥；用于港股/美股等行情的可选备用源。
+# 格式：Finnhub 控制台生成的 API Key 字符串。
+# 用法：配置后参与相应市场的行情/K 线降级链；没有密钥时自动跳过。
+# 默认：不启用。
+# ============================================================================
 # FINNHUB_API_KEY=
+
+# KEY：TUSHARE_TOKEN
+# 含义：Tushare Pro 的 API Token；用于 A 股行情/K 线的可选备用源。
+# 格式：Tushare Pro 账户生成的 Token 字符串。
+# 用法：配置后才会参与 A 股降级链；不配置则不调用。
+# 默认：不启用。
+# 缩写：Tushare = 一个中文金融数据接口平台（Tushare Pro）
+# ============================================================================
 # TUSHARE_TOKEN=
+
+# KEY：LIXINGER_TOKEN
+# 含义：理杏仁（Lixinger）开放 API 的 Token；用于指数估值、港股财务等补充数据。
+# 格式：理杏仁账户生成的 Token 字符串。
+# 用法：配置后才会启用理杏仁数据；不配置则跳过。
+# 默认：不启用。
+# ============================================================================
 # LIXINGER_TOKEN=
+
+# KEY：LONGBRIDGE_APP_KEY / LONGBRIDGE_APP_SECRET / LONGBRIDGE_ACCESS_TOKEN
+# 含义：Longbridge（长桥证券）OpenAPI 的应用 Key、应用 Secret 和访问 Token。
+# 格式：Longbridge 开发者控制台提供的三串字符串；三个要一起配置。
+# 示例：
+#   LONGBRIDGE_APP_KEY=your-app-key
+#   LONGBRIDGE_APP_SECRET=your-app-secret
+#   LONGBRIDGE_ACCESS_TOKEN=your-access-token
+# 用法：用于港股/美股行情、K 线等可选数据源；缺少任意一个则跳过。
+# 默认：不启用。
+# 缩写：Longbridge = 长桥证券；OpenAPI = Open Application Programming Interface
+# ============================================================================
 # LONGBRIDGE_APP_KEY=
 # LONGBRIDGE_APP_SECRET=
 # LONGBRIDGE_ACCESS_TOKEN=
 
-# 数据源模式（可选，默认 lean）：
-#   lean = 只用免 key 的稳定源（腾讯/新浪/东财/同花顺/yfinance 等），每个能力 2-3 个，日常够用。
-#   full = 额外启用 Tushare / Longbridge / Finnhub / AlphaVantage 等需要 key 的源，降级链更长、更慢。
-# 只有希望上面这些 key 源参与报价/K 线时才改成 full；否则保持注释或写 lean。
-# DATA_SOURCE_PROFILE=full
 
-# Optional sentiment (HK/US); A-shares use eastmoney guba + xueqiu.
+# ============================================================================
+# 4. 港股/美股社交情绪（Sentiment，可选）
+# ============================================================================
+# KEY：SENTIMENT_API_URL
+# 含义：社交情绪数据服务的基地址（base URL）。
+# 格式：完整的 http(s) URL，不要以 / 结尾也可以；默认使用 Adanos 服务。
+# 示例：https://api.adanos.org
+# 用法：只有同时配置 SENTIMENT_API_KEY 时才会发起请求。
+# 默认：https://api.adanos.org
+# 缩写：URL = Uniform Resource Locator（统一资源定位符）
+#       Adanos = 提供 Reddit / X（原 Twitter）/ Polymarket 情绪数据的服务
+# ============================================================================
 # SENTIMENT_API_URL=https://api.adanos.org
+
+# KEY：SENTIMENT_API_KEY
+# 含义：Adanos 社交情绪服务的 API Key，用于美股/港股 Reddit、X、Polymarket 情绪。
+# 格式：服务方提供的 API Key 字符串；请求时放在 X-API-Key 请求头。
+# 用法：不配置则跳过港美社交情绪；A 股仍使用东方财富股吧/雪球热度。
+# 默认：不启用。
+# 缩写：API = Application Programming Interface（应用程序接口）
+#       X = 原 Twitter（社交平台）
+#       Polymarket = 预测市场平台
+# ============================================================================
 # SENTIMENT_API_KEY=
 
-# Optional Xueqiu: xq_a_token cookie; expires and carries account/ToS risk.
+# KEY：XUEQIU_TOKEN
+# 含义：雪球（Xueqiu）的 xq_a_token Cookie 值，用于雪球讨论热度和部分行业数据。
+# 格式：从已登录雪球网页请求中复制的 Cookie 值，不是雪球用户名或密码。
+# 用法：可选；没有 token 时相关请求直接跳过，不报错。
+# 注意：Cookie 与账号绑定、会过期，使用可能受雪球服务条款限制。
+# 默认：不启用。
+# 缩写：Xueqiu = 雪球（中文投资社区）
+#       Cookie = 浏览器保存登录状态的文本标识
+# ============================================================================
 # XUEQIU_TOKEN=
+
+
+# ============================================================================
+# 5. 数据源模式（Data Source Profile）
+# ============================================================================
+# KEY：DATA_SOURCE_PROFILE
+# 含义：选择数据源代码的降级策略。
+# 格式：只能是小写的两个值之一：
+#   lean = 默认；每个能力只保留 2-3 个免密钥、维护较好的稳定源。
+#   full = 启用所有已声明的数据源，包括需要 key 的 Tushare、
+#          Longbridge、Finnhub、Alpha Vantage 等；降级链更长，可能更慢。
+# 用法：日常使用保持 lean；只有希望上面配置的 key 数据源参与行情/K 线时才用 full。
+# 默认：lean（不写这一行也是 lean）。
+# 注意：写其他值（例如 turbo、LEAN）会被设置页拒绝保存。
+# ============================================================================
+# DATA_SOURCE_PROFILE=lean
+
+
+# ============================================================================
+# 6. 数据文件路径覆盖（可选；通常不需要改）
+# ============================================================================
+# 以下 KEY 用于把插件数据放到自定义位置。推荐使用绝对路径；
+# 路径包含空格时用一对引号包住整个 VALUE。
+# 不配置时，默认都在 $DSH_HOME/stock-analysis/ 下面。
+# ============================================================================
+# KEY：STOCK_WATCHLIST_FILE
+# 含义：自选股列表 JSON 文件路径。
+# 格式：绝对文件路径；内容由插件维护，不要手工改成非法 JSON。
+# 默认：$DSH_HOME/stock-analysis/watchlist.json
+# ============================================================================
+# STOCK_WATCHLIST_FILE=/absolute/path/to/watchlist.json
+
+# KEY：STOCK_CACHE_DIR
+# 含义：行情/财务等慢速数据的本地缓存目录。
+# 格式：绝对目录路径；不存在时会自动创建。
+# 默认：$DSH_HOME/stock-analysis/cache
+# ============================================================================
+# STOCK_CACHE_DIR=/absolute/path/to/cache
+
+# KEY：STOCK_SIGNAL_STORE
+# 含义：交易信号记录文件路径（JSON Lines，每行一条 JSON）。
+# 格式：绝对文件路径；由 record_signal / evaluate_signals 等工具读写。
+# 默认：$DSH_HOME/stock-analysis/signals.jsonl
+# 缩写：JSON = JavaScript Object Notation（一种文本数据格式）
+#       JSONL / JSON Lines = 每行一个 JSON 对象的文本格式
+# ============================================================================
+# STOCK_SIGNAL_STORE=/absolute/path/to/signals.jsonl
+
+# KEY：STOCK_REVIEW_STORE
+# 含义：大盘/个股复盘历史记录文件路径（JSON Lines）。
+# 格式：绝对文件路径；由市场复盘历史工具读写。
+# 默认：$DSH_HOME/stock-analysis/reviews.jsonl
+# ============================================================================
+# STOCK_REVIEW_STORE=/absolute/path/to/reviews.jsonl
 `;
 
 const CONFIG_KEYS = new Set([
