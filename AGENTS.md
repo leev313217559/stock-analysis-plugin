@@ -91,3 +91,75 @@ Hard rules:
 - After a merge run the full verification in the guardrails doc: Python tests,
   tsc, dsh tests, build, keyword audit, staged tarball, and a check that no
   upstream host files returned.
+
+## Fork operating context
+
+Things that are easy to undo by accident. File-level conflict rules stay in
+`docs/upstream-merge-guardrails.md`.
+
+### Install and runtime
+
+- Local install is a **directory link**:
+  `~/.dsh/profiles/desktop/package.json` →
+  `link:/Users/liwei/Documents/gitrepo/stock-analysis-plugin/dsh`.
+  The repo path is load-bearing: `dsh/{tools,skills,schemas,templates,strategies,scripts}`
+  and `.venv` are symlinks listed in `.git/info/exclude`. Do not move or rename
+  the repo; do not `git clean -xdf` (`dist/` and `.venv/` are ignored build
+  state).
+- The plugin entry is the built `dsh/dist/index.js`. After editing `dsh/*.ts`
+  or the dashboard, run `npm run build:dsh` and restart/reload dsh, otherwise
+  the old bundle keeps running. Python tools are spawned per call, so
+  `tools/*.py` changes apply immediately.
+- The venv is built from pyenv 3.11 (`.venv/bin/python3` → pyenv 3.11.16). The
+  macOS system `/usr/bin/python3` is 3.9 and once broke plugin postinstall;
+  never build the venv with it.
+- A clean checkout is `npm ci --ignore-scripts` in the repo root, followed by
+  `node scripts/setup-python.mjs` if `.venv` is missing. dsh's pnpm install
+  does not run third-party postinstalls; use the profile's `allowBuilds` or run
+  the setup script manually.
+
+### History and branches
+
+- Only `custom` and `main` exist as local branches and they stay in sync (same
+  commit at rest); do upstream merges on a temporary branch, then
+  fast-forward both (never merge upstream directly on `custom`).
+- Two **synthetic merges** (`6f3fb3c` recording `988404d`, `dd2dafa` recording
+  `d9baf3b`/`af8c2dc`) have trees identical to their first parent. They exist
+  only to move the merge base; never "unskip" them to restore
+  #98/#99/#105/#107. As of 2026-11-29 the merge base is `e1d7736` (#108).
+- Package version has stayed `0.2.11` and is decoupled from upstream tags (which
+  are up to `v0.2.16`); releases are manual `custom-v*` and set the version via
+  `scripts/sync-version.sh`. Do not bump it casually in a merge.
+
+### Merge traps already paid for
+
+- Judge dependencies by `tools/requirements.txt`, not the local `.venv`:
+  upstream #91 brought the legacy baostock fallback back, it survived the #93
+  merge, and only clean CI caught it (the local venv happened to have
+  baostock). Keep baostock out.
+- Run `ruff check` **and** `ruff format --check`; a missed format once turned CI
+  red.
+- Upstream re-adds hosts/shared schema/workflows; keep them deleted. It also
+  assumes 30-day charts, HK/US breadth, `#pulse`, and its own AGENTS/README;
+  take only the relevant logic.
+- `e2e-llm`/`e2e-host` skip when LLM secrets are absent; `network` and
+  `e2e-llm` are `continue-on-error`, so a red check there does not fail the
+  run.
+- After any merge, update the guardrails chronology. If upstream adds a tool,
+  the count is coupled across fixture, discovery test, export script,
+  `docs/tool-keywords.md`, README/AGENTS and search cases.
+
+### Decisions that look like bugs
+
+- A-share-only breadth, no `#pulse`, 120-day/intraday charts; the
+  dashboard/watchlist does not show off-exchange fund NAV or advisory
+  portfolios (#98 skipped) — fund NAV is query-only via `get_fund_quote`; no
+  TIAA/youzhiyouxing; no visual strategy editor (YAML + backtest only); root
+  package private, only the dsh bundle published.
+
+### Security
+
+- Never print keys or cookies; config stays mode 600. Requirements are unpinned
+  and `postinstall` runs pip install (known supply-chain risk). Tushare is
+  still plain `http://api.tushare.pro`; avoid configuring it until that is
+  HTTPS.
