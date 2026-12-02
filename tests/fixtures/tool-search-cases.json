@@ -52,5 +52,9 @@
   {"query": "市场宽度 涨跌家数", "expect": ["get_market_stats"]},
   {"query": "热门股 人气榜", "expect": ["get_hot_stocks"]},
   {"query": "主题新闻 搜索", "expect": ["search_stock_news"]},
-  {"query": "新闻速递 最新报道", "expect": ["get_news"]}
+  {"query": "新闻速递 最新报道", "expect": ["get_news"]},
+  {"query": "分时承接 做T", "expect": ["analyze_intraday_t0"]},
+  {"query": "VWAP 回踩 分钟", "expect": ["analyze_intraday_t0"]},
+  {"query": "宏观流动性 DR007", "expect": ["get_macro_anchors"]},
+  {"query": "HIBOR 南向资金", "expect": ["get_macro_anchors"]}
 ]

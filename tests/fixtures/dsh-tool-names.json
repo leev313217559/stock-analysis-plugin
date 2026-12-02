@@ -1,6 +1,7 @@
 [
   "analyze_disclosure_changes",
   "analyze_event_study",
+  "analyze_intraday_t0",
   "analyze_pattern",
   "analyze_portfolio_risk",
   "analyze_position_context",

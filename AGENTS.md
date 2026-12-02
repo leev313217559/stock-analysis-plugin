@@ -5,10 +5,10 @@ A dsh-only stock analysis plugin: one Python CLI core, one dsh adapter, and a lo
 ## Architecture
 
 - `tools/*.py` — the single source of truth for stock data and calculations. Every tool prints JSON on stdout.
-- `dsh/index.ts` — dsh Cordis plugin. Registers 76 tools via `defineTool`; each tool carries inline `keywords` for discovery and dispatches to a `tools/*.py` CLI with argv, never a shell.
+- `dsh/index.ts` — dsh Cordis plugin. Registers 77 tools via `defineTool`; each tool carries inline `keywords` for discovery and dispatches to a `tools/*.py` CLI with argv, never a shell.
 - `dsh/discovery.ts` — on-demand `stock_tool_search`; core tools stay eager, aliases are derived from inline keywords.
 - `dsh/dashboard.ts` + `dsh/web/` — local-only dashboard server and browser UI.
-- `skills/*/SKILL.md` — 21 methodology/workflow skills registered by the dsh adapter.
+- `skills/*/SKILL.md` — 22 methodology/workflow skills registered by the dsh adapter.
 - `mcp_host/`, `pi/`, `openclaw/`, `hermes/` are intentionally absent in this fork; do not reintroduce them.
 
 ## Commands
@@ -68,7 +68,7 @@ Hard rules:
 - Keep the host surface dsh-only. Never reintroduce `pi/`, `openclaw/`,
   `hermes/`, `mcp_host/`, `typings/openclaw/`, `scripts/tool-calls.mjs`,
   `tools/tool_schemas.json`, or their tests/docs/workflows.
-- Keep tool definitions **inline** in `dsh/index.ts` (currently 76 tools) with
+- Keep tool definitions **inline** in `dsh/index.ts` (currently 77 tools) with
   inline `keywords`. Do not adopt upstream's shared schema indirection.
 - Keep the fork dashboard, not upstream's: A-share breadth only, no HK/US
   breadth or `#pulse`; 120-day watchlist/index charts + intraday/MA/volume/
@@ -126,9 +126,9 @@ Things that are easy to undo by accident. File-level conflict rules stay in
 - Two **synthetic merges** (`6f3fb3c` recording `988404d`, `dd2dafa` recording
   `d9baf3b`/`af8c2dc`) have trees identical to their first parent. They exist
   only to move the merge base; never "unskip" them to restore
-  #98/#99/#105/#107. As of 2026-11-29 the merge base is `e1d7736` (#108).
+  #98/#99/#105/#107. As of 2026-12-02 the merge base is `ded45ae` (#111).
 - Package version has stayed `0.2.11` and is decoupled from upstream tags (which
-  are up to `v0.2.16`); releases are manual `custom-v*` and set the version via
+  are up to `v0.2.17`); releases are manual `custom-v*` and set the version via
   `scripts/sync-version.sh`. Do not bump it casually in a merge.
 
 ### Merge traps already paid for

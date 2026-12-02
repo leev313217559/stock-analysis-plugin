@@ -290,13 +290,13 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
     pyTool({
       name: "get_macro_anchors",
       description:
-        "查询跨市场宏观、利率、汇率与风险偏好基准（免Key，缓存1小时）：包含中美10年期国债收益率与美债2Y（及中美利差/美债10Y-2Y利差bp）、美元指数DXY、USD/CNH、USD/HKD、推导HKD/CNY，以及VIX、COMEX黄金与WTI原油。适用于DCF无风险利率锚、跨币种组合汇率参考与大盘复盘宏观背景",
-      keywords: ["宏观", "利率", "国债收益率", "美债", "中美利差", "美元指数", "DXY", "汇率", "USDCNH", "USDHKD", "HKDCNY", "VIX", "黄金", "原油", "macro", "risk free rate", "treasury yield", "gold", "crude oil"],
+        "查询跨市场宏观、利率、汇率与风险偏好基准（免Key，缓存1小时）：默认组包含中美10年期国债收益率与美债2Y（及中美利差/美债10Y-2Y利差bp）、美元指数DXY、USD/CNH、USD/HKD、推导HKD/CNY，以及VIX、COMEX黄金与WTI原油；可选liquidity_a/liquidity_hk查询A股与港股的流动性、信用和资金面。适用于DCF无风险利率锚、跨币种组合汇率参考与大盘复盘宏观背景",
+      keywords: ["宏观", "利率", "国债收益率", "美债", "中美利差", "美元指数", "DXY", "汇率", "USDCNH", "USDHKD", "HKDCNY", "VIX", "黄金", "原油", "流动性", "DR007", "HIBOR", "LPR", "社融", "macro", "risk free rate", "treasury yield", "gold", "crude oil", "liquidity"],
       parameters: {
         group: {
           type: "string",
-          enum: ["all", "rates", "fx", "risk"],
-          description: "基准分组：all=全部（默认），rates=中美无风险利率，fx=汇率与美元指数，risk=VIX/黄金/原油",
+          enum: ["all", "rates", "fx", "risk", "liquidity_a", "liquidity_hk"],
+          description: "基准分组：all=原有rates+fx+risk指标（默认，不含流动性组），rates=中美无风险利率，fx=汇率与美元指数，risk=VIX/黄金/原油；liquidity_a=A股利率、回购定盘、LPR、M1和社融；liquidity_hk=港股美元名义/实际利率、汇率、HIBOR和南向资金",
         },
         days: { type: "integer", description: "历史统计窗口天数（2..365 整数，默认 30）" },
       },
@@ -629,6 +629,130 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
       ],
     })
   );
+
+  register(closedTool({
+    name: "analyze_intraday_t0",
+    description:
+      "A股分钟级分时承接与底仓T0观察、无状态回放。基于调用方已有的1m/5m OHLCV、可选逐笔和底仓，输出VWAP、支撑回踩、两根确认、数据缺失与等量配对条件；无自动下单。analyze=单日观察（默认），需同一交易日从开盘起连续、已收盘的分钟K线（时间戳为收盘时点并带UTC偏移，成交量为股、成交额为元）；backtest=按sessions逐日回放固定阈值，需每个session提供price_limits与regime。只有日线、盘口快照或未收盘分钟数据时不可用。",
+    keywords: ["分时承接", "做T", "T0", "底仓T0", "VWAP", "回踩", "支撑", "分钟K线", "逐笔", "主动买卖", "分时回放", "intraday", "T+0", "replay", "minute bars", "support hold"],
+    parameters: {
+      mode: {
+        type: "string",
+        enum: ["analyze", "backtest"],
+        description: "analyze=单日观察（默认）；backtest=按sessions逐日回放固定阈值",
+      },
+      market: { type: "string", enum: ["A"], description: "市场，仅支持A股" },
+      period: { type: "string", enum: ["1m", "5m"], description: "已收盘K线周期，默认1m" },
+      bars: {
+        type: "array",
+        description: "当日从开盘起连续的已收盘分钟OHLCV；时间戳为收盘时点，成交量为股，逐根成交额为元",
+        items: {
+          type: "object",
+          properties: {
+            timestamp: { type: "string", description: "带UTC偏移的ISO 8601时间", required: true },
+            open: { type: "number", required: true },
+            high: { type: "number", required: true },
+            low: { type: "number", required: true },
+            close: { type: "number", required: true },
+            volume: { type: "integer", required: true },
+            amount: { type: "number" },
+          },
+          additionalProperties: false,
+        },
+      },
+      support: {
+        type: "object",
+        description: "回踩前已知且固定的支撑价及时间",
+        properties: {
+          price: { type: "number", required: true },
+          basis: {
+            type: "string",
+            enum: ["platform", "intraday_low", "daily_ma5", "daily_ma10", "minute_ma5", "minute_ma10", "vwap"],
+            required: true,
+          },
+          as_of: { type: "string", description: "带UTC偏移的ISO 8601时间", required: true },
+        },
+        additionalProperties: false,
+      },
+      ticks: {
+        type: "array",
+        description: "可选真实逐笔，volume为股",
+        items: {
+          type: "object",
+          properties: {
+            timestamp: { type: "string", description: "带UTC偏移的ISO 8601时间", required: true },
+            side: { type: "string", enum: ["buy", "sell", "unknown"], required: true },
+            volume: { type: "integer", required: true },
+          },
+          additionalProperties: false,
+        },
+      },
+      tick_side_basis: { type: "string", description: "逐笔主动买卖方向的来源和判定口径；提供ticks时必填" },
+      benchmark_bars: {
+        type: "array",
+        description: "大盘分钟收盘价，时间与个股一致",
+        items: {
+          type: "object",
+          properties: {
+            timestamp: { type: "string", description: "带UTC偏移的ISO 8601时间", required: true },
+            close: { type: "number", required: true },
+          },
+          additionalProperties: false,
+        },
+      },
+      sector_bars: {
+        type: "array",
+        description: "行业分钟收盘价，时间与个股一致",
+        items: {
+          type: "object",
+          properties: {
+            timestamp: { type: "string", description: "带UTC偏移的ISO 8601时间", required: true },
+            close: { type: "number", required: true },
+          },
+          additionalProperties: false,
+        },
+      },
+      daily_ma5: { type: "number", description: "用已完成日K算出的MA5，仅作趋势过滤" },
+      price_limits: {
+        type: "object",
+        description: "分析模式使用当日实际涨跌停价；缺失时仍可观察承接，配对数量留空。回放在每个session提供",
+        properties: {
+          lower: { type: "number", required: true },
+          upper: { type: "number", required: true },
+        },
+        additionalProperties: false,
+      },
+      target_price: { type: "number", description: "预先设定的配对退出参考价" },
+      order: {
+        type: "object",
+        description: "底仓股数、可卖股数、最小单位、可用现金和往返成本；回放必填",
+        properties: {
+          base_shares: { type: "integer", required: true },
+          sellable_shares: { type: "integer", required: true },
+          lot_size: { type: "integer", required: true },
+          cash: { type: "number", required: true },
+          buy_fee_bps: { type: "number", required: true },
+          sell_fee_bps: { type: "number", required: true },
+          minimum_fee: { type: "number", required: true },
+          slippage_bps: { type: "number", required: true },
+        },
+        additionalProperties: false,
+      },
+      sessions: {
+        type: "array",
+        description: "回放专用，按日递增。每项使用上述观察字段，另含price_limits.lower/upper与事先确定的regime；底仓及成本用顶层order",
+        items: { type: "object", additionalProperties: true },
+      },
+      out_of_sample_from: {
+        type: "string",
+        description: "回放专用，样本外起始交易日YYYY-MM-DD（含该日）",
+      },
+    },
+    async execute(params) {
+      return withJsonInput(params, (path: string) =>
+        runPy("intraday_t0.py", [params.mode === "backtest" ? "backtest" : "analyze", "--input", path]));
+    },
+  }));
 
   // --- Market Tools ---
 

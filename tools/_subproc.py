@@ -6,6 +6,7 @@ so this resolves both when a tool runs as a script (sys.path[0] = tools/) and wh
 pytest imports it as tools.*.
 """
 
+import argparse
 import contextlib
 import json
 import math
@@ -34,6 +35,12 @@ except ImportError:  # runpy.run_path / host-owned "tools" namespace: load the s
 
 
 COMMAND_BUDGETS = json.loads((Path(TOOLS_DIR) / "cli_budgets.json").read_text(encoding="utf-8"))
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        print(json.dumps({"error": "Invalid command arguments; see --help"}))
+        raise SystemExit(2)
 
 
 def command_timeout(script: str, args: list) -> int:

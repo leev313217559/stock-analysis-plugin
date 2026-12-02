@@ -4,7 +4,7 @@
 // (defineTool is identity, so the options object is captured verbatim).
 // Verifies:
 //   - the plugin exports the cordis function-plugin form (name/inject/apply)
-//   - all 76 tools register, aligned with the dsh tool-name fixture
+//   - all 77 tools register, aligned with the dsh tool-name fixture
 //   - the dsh bundle manifest (package.json dsh.bundle.patch + cordis.patch.yml)
 //     is wired for the profile loader
 //   - every tool's execute() dispatches to a tools/*.py CLI (stubbed executor)
@@ -175,6 +175,7 @@ const sampleArgs: Record<string, Record<string, unknown>> = {
   "analyze_portfolio_risk": {"positions": [{"symbol": "AAPL", "price": 100, "quantity": 10, "currency": "USD"}], "base_currency": "USD", "cash": 100},
   "plan_portfolio_rebalance": {"base_currency": "USD", "cash": 100, "positions": [], "targets": [{"symbol": "AAPL", "weight": 1, "price": 100, "currency": "USD", "lot_size": 1}]},
   "calculate_position_size": {"equity": 100000, "cash": 20000, "entry_price": 100, "stop_price": 95, "risk_fraction": 0.01, "lot_size": 100},
+  analyze_intraday_t0: { bars: [] },
   "analyze_event_study": {"prices": [{"date": "2026-01-02", "close": 100}, {"date": "2026-01-05", "close": 110}], "benchmark_prices": [{"date": "2026-01-02", "close": 100}, {"date": "2026-01-05", "close": 100}], "event_dates": ["2026-01-05"], "price_basis": "adjusted", "horizons": [0]},
   "validate_backtest": {"datasets": [], "strategies": []},
   "compare_analysis_snapshots": {"previous": {"价格": 10}, "current": {"价格": 12}},
