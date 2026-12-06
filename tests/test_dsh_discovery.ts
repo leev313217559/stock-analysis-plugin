@@ -48,6 +48,9 @@ try {
     return JSON.parse(String(result.value));
   };
 
+  for (const name of ["get_quote", "get_kline", "get_market_indices", "get_market_stats", "get_market_review", "get_technical_analysis", "get_news"]) {
+    assert(CORE_TOOLS.has(name), `${name} must stay in the eager core set`);
+  }
   const initial = await names(first);
   for (const name of ["other_plugin", "stock_tool_search", ...CORE_TOOLS]) {
     assert(initial.includes(name), `core tool ${name} should be eager`);
