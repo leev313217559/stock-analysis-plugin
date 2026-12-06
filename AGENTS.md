@@ -126,7 +126,7 @@ Things that are easy to undo by accident. File-level conflict rules stay in
 - Two **synthetic merges** (`6f3fb3c` recording `988404d`, `dd2dafa` recording
   `d9baf3b`/`af8c2dc`) have trees identical to their first parent. They exist
   only to move the merge base; never "unskip" them to restore
-  #98/#99/#105/#107. As of 2026-12-02 the merge base is `ded45ae` (#111).
+  #98/#99/#105/#107. As of 2026-12-06 the merge base is `c392714` (#112).
 - Package version has stayed `0.2.11` and is decoupled from upstream tags (which
   are up to `v0.2.17`); releases are manual `custom-v*` and set the version via
   `scripts/sync-version.sh`. Do not bump it casually in a merge.
@@ -142,6 +142,10 @@ Things that are easy to undo by accident. File-level conflict rules stay in
 - Upstream re-adds hosts/shared schema/workflows; keep them deleted. It also
   assumes 30-day charts, HK/US breadth, `#pulse`, and its own AGENTS/README;
   take only the relevant logic.
+- Upstream #112 reintroduced the removed Brave/Bocha/SerpAPI clients and the old
+  adanos `/sentiment/*` Bearer routes; keep Tavily/SearXNG, the `X-API-Key`
+  `/{source}/stocks/v1/...` routes, and the `http_get`/`http_post` pooling.
+  Do not assume upstream `sparkCache`/section caching exists in this fork.
 - `e2e-llm`/`e2e-host` skip when LLM secrets are absent; `network` and
   `e2e-llm` are `continue-on-error`, so a red check there does not fail the
   run.

@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import contextvars
 import json
 import math
 import os
@@ -16,13 +17,27 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _cache import CACHE_DIR, DAY, WEEK, atomic_write, cached, cached_values  # noqa: E402
-from _subproc import error_message, run_tool, scrub_secrets, socket_timeout, utf8_stdio  # noqa: E402
+from _subproc import (  # noqa: E402
+    error_message,
+    http_get,
+    http_post,
+    run_tool,
+    scrub_secrets,
+    socket_timeout,
+    utf8_stdio,
+)
 from trading_calendar import market_now  # noqa: E402
 
 # Explicitly exchange-prefixed A-share codes (sh600519 / sz000858 / bj920001).
 # Bare 6-digit codes are always stocks; the prefix is the disambiguation escape
 # hatch for index codes (sh000001 = 上证指数, not 平安银行).
 _A_PREFIXED_RE = re.compile(r"(?:sh|sz|bj)\d{6}", re.IGNORECASE)
+
+
+class _QuoteMissing(ValueError):
+    """The provider answered but has no quote for this code."""
+
+
 _A_INDEX_RE = re.compile(r"(?:sh000\d{3}|sz399\d{3})", re.IGNORECASE)
 # Yahoo has no Hang Seng Tech index; Tencent serves its live quote and daily history.
 _TENCENT_HK_INDEX = {"^HSTECH": "hkHSTECH"}
@@ -322,15 +337,28 @@ def _tencent_us_code(symbol: str) -> str:
 
 
 def _tencent_raw(codes: str) -> bytes:
-    import requests
-
-    resp = requests.get(f"https://qt.gtimg.cn/q={codes}", timeout=10)
+    resp = http_get(f"https://qt.gtimg.cn/q={codes}", timeout=10)
     resp.raise_for_status()
     return resp.content
 
 
+_TENCENT_PREFETCH: contextvars.ContextVar[tuple[frozenset[str], object] | None] = contextvars.ContextVar(
+    "tencent_prefetch", default=None
+)
+
+
 def _tencent_fields(code: str) -> list:
-    return _gbk_var_payload(_tencent_raw(code)).split("~")
+    prefetch = _TENCENT_PREFETCH.get()
+    if prefetch is not None:
+        codes, resolve = prefetch
+        if code in codes:
+            prefetched = resolve()
+            if prefetched is not None and code in prefetched:
+                return list(prefetched[code])
+    body = _tencent_raw(code)
+    if _A_PREFIXED_RE.fullmatch(code) and body.strip() == b'v_pv_none_match="1";':
+        raise _QuoteMissing(f"tencent returned no quote for {code}")
+    return _gbk_var_payload(body).split("~")
 
 
 def _tencent_batch_fields(codes: list[str]) -> dict[str, list[str]]:
@@ -424,7 +452,6 @@ def _kline_tencent(symbol: str, period: str, count: int) -> list:
     """Tencent kline via web.ifzq.gtimg.cn. Rows are [date, open, close, high, low,
     volume] ascending (A: 手, HK/US: shares); raw series are accepted only for explicit indices.
     HK/US stocks need the hk/us endpoints: the generic one ignores qfq for them."""
-    import requests
 
     p_map = {"daily": "day", "weekly": "week", "monthly": "month"}
     p = p_map.get(period, "day")
@@ -443,7 +470,7 @@ def _kline_tencent(symbol: str, period: str, count: int) -> list:
         endpoint, code = "usfqkline", f"us{f[2]}"
     else:
         code = _cn_code(symbol)
-    resp = requests.get(
+    resp = http_get(
         f"https://web.ifzq.gtimg.cn/appstock/app/{endpoint}/get",
         params={"param": f"{code},{p},,,{count},qfq"},
         timeout=10,
@@ -476,10 +503,10 @@ def _kline_tencent(symbol: str, period: str, count: int) -> list:
 def _quote_sina(symbol: str) -> dict:
     """Sina quote via hq.sinajs.cn. Requires a finance.sina.com.cn Referer or the
     endpoint answers 403. GBK-encoded CSV; volume arrives in 股 → normalized to 手."""
-    import requests
 
-    resp = requests.get(
-        f"https://hq.sinajs.cn/list={_cn_code(symbol)}",
+    code = _cn_code(symbol)
+    resp = http_get(
+        f"https://hq.sinajs.cn/list={code}",
         headers={"Referer": "https://finance.sina.com.cn"},
         timeout=10,
     )
@@ -513,9 +540,7 @@ def _kline_sina(symbol: str, period: str, count: int) -> list:
     only supported period). Unadjusted; volume arrives in 股 → normalized to 手."""
     if period != "daily":
         raise ValueError("sina kline supports daily period only")
-    import requests
-
-    resp = requests.get(
+    resp = http_get(
         "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_k=/CN_MarketDataService.getKLineData",
         params={"symbol": _cn_code(symbol), "scale": "240", "ma": "no", "datalen": str(min(count, 1023))},
         headers={"Referer": "https://finance.sina.com.cn"},
@@ -645,15 +670,13 @@ def _tushare(api_name: str, params: dict, fields: str | None = None, error: str 
     """POST one tushare HTTP API call; returns (fields, items) or raises with the API message."""
     import os
 
-    import requests
-
     token = os.environ.get("TUSHARE_TOKEN")
     if not token:
         raise ValueError("TUSHARE_TOKEN not set")
     body = {"api_name": api_name, "token": token, "params": params}
     if fields:
         body["fields"] = fields
-    data = requests.post("http://api.tushare.pro", json=body, timeout=15).json()
+    data = http_post("http://api.tushare.pro", json=body, timeout=15).json()
     if data.get("code") != 0 or not data.get("data", {}).get("items"):
         raise ValueError(f"{error}: {data.get('msg', '')}")
     return data["data"]["fields"], data["data"]["items"]
@@ -898,8 +921,6 @@ def _kline_alphavantage(symbol: str, period: str, count: int) -> list:
     """Alpha Vantage kline. US stocks only. Requires ALPHAVANTAGE_API_KEY."""
     import os
 
-    import requests
-
     api_key = os.environ.get("ALPHAVANTAGE_API_KEY")
     if not api_key:
         raise ValueError("ALPHAVANTAGE_API_KEY not set")
@@ -915,7 +936,7 @@ def _kline_alphavantage(symbol: str, period: str, count: int) -> list:
         "monthly": "Monthly Adjusted Time Series",
     }
 
-    resp = requests.get(
+    resp = http_get(
         "https://www.alphavantage.co/query",
         params={
             "function": fn_map.get(period, fn_map["daily"]),
@@ -960,13 +981,11 @@ def _quote_alphavantage(symbol: str) -> dict:
     """Alpha Vantage quote. US stocks only."""
     import os
 
-    import requests
-
     api_key = os.environ.get("ALPHAVANTAGE_API_KEY")
     if not api_key:
         raise ValueError("ALPHAVANTAGE_API_KEY not set")
 
-    resp = requests.get(
+    resp = http_get(
         "https://www.alphavantage.co/query",
         params={"function": "GLOBAL_QUOTE", "symbol": symbol, "apikey": api_key},
         timeout=20,
@@ -1079,10 +1098,8 @@ _EM_PAGE = 100  # clist caps pz at 100 rows
 
 def _get_json(url: str, params: dict) -> dict:
     """GET an eastmoney JSON API; relative paths are push2 qt endpoints."""
-    import requests
-
     url = url if "://" in url else f"{_EM_PUSH2}/{url}"
-    resp = requests.get(url, params=params, headers=_EM_HEADERS, timeout=10)
+    resp = http_get(url, params=params, headers=_EM_HEADERS, timeout=10)
     resp.raise_for_status()
     return resp.json()
 
@@ -1357,10 +1374,11 @@ def cmd_quote(args):
 
 
 QUOTES_DEADLINE = 30  # dsh/dashboard.ts allows the whole process 40 s
+QUOTES_PREFETCH_DEADLINE = 8  # Bound prefetch inside the same total deadline so slow downloads stay isolated
 QUOTES_MAX = 40
 
 
-def _batch(symbols_arg: str, one, label: str) -> list | dict:
+def _batch(symbols_arg: str, one, label: str, *, deadline: float | None = None, before_slot=None) -> list | dict:
     """Run `one(symbol)` for several symbols in one process for the dsh dashboard; rows follow input order,
     a failure or a row still running at the deadline stays per row."""
     symbols = [symbol.strip() for symbol in symbols_arg.split(",") if symbol.strip()]
@@ -1370,6 +1388,8 @@ def _batch(symbols_arg: str, one, label: str) -> list | dict:
     workers = threading.BoundedSemaphore(8)
 
     def run(index, symbol):
+        if before_slot is not None:
+            before_slot(symbol)
         with workers:
             try:
                 rows[index] = one(symbol)
@@ -1377,17 +1397,66 @@ def _batch(symbols_arg: str, one, label: str) -> list | dict:
                 rows[index] = {"error": error_message(e)}
 
     # Daemon threads: a provider that hangs past the deadline cannot keep the process (and every other row) alive.
-    threads = [threading.Thread(target=run, args=item, daemon=True) for item in enumerate(symbols)]
+    threads = [
+        threading.Thread(target=contextvars.copy_context().run, args=(run, index, symbol), daemon=True)
+        for index, symbol in enumerate(symbols)
+    ]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + QUOTES_DEADLINE
+    if deadline is None:
+        deadline = time.monotonic() + QUOTES_DEADLINE
     for thread in threads:
         thread.join(max(0, deadline - time.monotonic()))
     return list(rows)
 
 
+_DEFAULT_CMD_QUOTE = cmd_quote
+_DEFAULT_QUOTE_TENCENT = _quote_tencent
+
+
 def cmd_quotes(args):
-    return _batch(args.symbols, lambda symbol: cmd_quote(argparse.Namespace(symbol=symbol)), "quote")
+    deadline = time.monotonic() + QUOTES_DEADLINE
+    prefetch_handle = None
+    before_slot = None
+    if cmd_quote is _DEFAULT_CMD_QUOTE and _quote_tencent is _DEFAULT_QUOTE_TENCENT:
+        symbols = [symbol.strip() for symbol in args.symbols.split(",") if symbol.strip()]
+        if 0 < len(symbols) <= QUOTES_MAX:
+            a_symbols = {symbol for symbol in symbols if detect_market(symbol) == "A"}
+            a_codes = list(dict.fromkeys(_cn_code(symbol) for symbol in symbols if symbol in a_symbols))
+            if len(a_codes) >= 2:
+                box: list = []
+                done = threading.Event()
+                prefetch_deadline = min(deadline, time.monotonic() + QUOTES_PREFETCH_DEADLINE)
+
+                def _run_prefetch():
+                    try:
+                        with contextlib.suppress(Exception):
+                            box.append(_tencent_batch_fields(a_codes))
+                    finally:
+                        done.set()
+
+                def _resolve_prefetch():
+                    remaining = prefetch_deadline - time.monotonic()
+                    if remaining > 0:
+                        done.wait(remaining)
+                    return box[0] if box else None
+
+                # Start prefetch asynchronously and wait before acquiring worker slots so non-A rows
+                # never queue behind waiting A-share threads even when 8+ A-share symbols precede them.
+                threading.Thread(target=_run_prefetch, daemon=True).start()
+                prefetch_handle = (frozenset(a_codes), _resolve_prefetch)
+                before_slot = lambda symbol: _resolve_prefetch() if symbol in a_symbols else None  # noqa: E731
+    token = _TENCENT_PREFETCH.set(prefetch_handle)
+    try:
+        return _batch(
+            args.symbols,
+            lambda symbol: cmd_quote(argparse.Namespace(symbol=symbol)),
+            "quote",
+            deadline=deadline,
+            before_slot=before_slot,
+        )
+    finally:
+        _TENCENT_PREFETCH.reset(token)
 
 
 def cmd_klines(args):
@@ -2167,9 +2236,7 @@ _TV_KEYS["dividends_yield_current"] = "dividend_yield"
 
 
 def _tradingview_scan(region: str, body: dict) -> dict:
-    import requests
-
-    resp = requests.post(f"https://scanner.tradingview.com/{region}/scan", json=body, timeout=15)
+    resp = http_post(f"https://scanner.tradingview.com/{region}/scan", json=body, timeout=15)
     resp.raise_for_status()
     return resp.json()
 
@@ -2215,10 +2282,9 @@ def _hkex_equity_symbols() -> list[str]:
     from io import BytesIO
 
     import pandas as pd
-    import requests
 
     url = "https://www.hkex.com.hk/eng/services/trading/securities/securitieslists/ListOfSecurities.xlsx"
-    response = requests.get(url, timeout=15)
+    response = http_get(url, timeout=15)
     response.raise_for_status()
     columns = ["Stock Code", "Category", "Trading Currency"]
     sheet = pd.read_excel(BytesIO(response.content), header=2, usecols=columns, dtype=str)
@@ -2729,9 +2795,14 @@ def cmd_sector_rankings(args):
             sources.append(_sourced("sina", lambda: _sector_rankings_sina("概念")))
         label = f"sector_rankings:{board_type}"
     try:
-        rows = _failover(sources, label=label)
-        if not rows:
-            raise ValueError(f"no {board_type} board rankings data")
+
+        def fetch_rows():
+            fetched = _failover(sources, label=label)
+            if not fetched:
+                raise ValueError(f"no {board_type} board rankings data")
+            return fetched
+
+        rows = [dict(r) for r in cached(f"sector-rankings:v1:{market}:{board_type}", 30, fetch_rows)]
     except Exception as e:
         return {"error": error_message(e)}
     for r in rows:
@@ -3395,39 +3466,44 @@ def _market_stats_a() -> dict:
     Tencent index totals, while optional movers/median/samples degrade to
     empty/null instead of failing the whole dashboard request.
     """
-    body = _get_json("https://push2ex.eastmoney.com/getTopicZDFenBu", _EM_LIMIT_POOL).get("data") or {}
-    buckets = {int(k): int(v) for item in body.get("fenbu") or [] for k, v in item.items()}
-    if not buckets:
-        raise ValueError("eastmoney breadth distribution unavailable")
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _safe(call, default):
+        try:
+            return call()
+        except Exception:
+            return default
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fenbu_f = pool.submit(_get_json, "https://push2ex.eastmoney.com/getTopicZDFenBu", _EM_LIMIT_POOL)
+        index_f = pool.submit(_em_ulist, ["1.000001", "0.399001", "0.899050"], "f6")
+        gainers_f = pool.submit(_movers, "A", True)
+        losers_f = pool.submit(_movers, "A", False)
+        body = fenbu_f.result().get("data") or {}
+        buckets = {int(k): int(v) for item in body.get("fenbu") or [] for k, v in item.items()}
+        if not buckets:
+            raise ValueError("eastmoney breadth distribution unavailable")
+        index_rows = _safe(index_f.result, [])
+        total, gainers = _safe(gainers_f.result, (0, []))
+        _, losers = _safe(losers_f.result, (0, []))
+
     up = sum(v for k, v in buckets.items() if k > 0)
     down = sum(v for k, v in buckets.items() if v and k < 0)
     flat = buckets.get(0, 0)
     trade_date = str(body.get("qdate") or "")
-    try:
-        index_rows = _em_ulist(["1.000001", "0.399001", "0.899050"], "f6")  # 沪 + 深 + 北 market turnover
-        turnovers = [_parse_float(r.get("f6")) for r in index_rows]
-    except Exception:
-        turnovers = []
+    turnovers = [_parse_float(r.get("f6")) for r in index_rows]
     total_turnover = round(sum(turnovers), 0) if turnovers and None not in turnovers else _a_turnover_tencent()
-    total, gainers = 0, []
-    with contextlib.suppress(Exception):
-        total, gainers = _movers("A", True)
-    try:
-        _, losers = _movers("A", False)
-    except Exception:
-        losers = []
+
     median = None
-    if total:
-        with contextlib.suppress(Exception):
-            median = _median_change("A", total, up, flat, up + down + flat)
-    try:
-        limit_up_samples = _limit_samples("getTopicZTPool", "fbt:asc", trade_date)
-    except Exception:
-        limit_up_samples = []
-    try:
-        limit_down_samples = _limit_samples("getTopicDTPool", "fund:asc", trade_date)
-    except Exception:
-        limit_down_samples = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        median_f = pool.submit(_median_change, "A", total, up, flat, up + down + flat) if total else None
+        zt_f = pool.submit(_limit_samples, "getTopicZTPool", "fbt:asc", trade_date)
+        dt_f = pool.submit(_limit_samples, "getTopicDTPool", "fund:asc", trade_date)
+        if median_f is not None:
+            median = _safe(median_f.result, None)
+        limit_up_samples = _safe(zt_f.result, [])
+        limit_down_samples = _safe(dt_f.result, [])
+
     return {
         "total_stocks": up + down + flat,
         "up_count": up,
@@ -3564,60 +3640,101 @@ def cmd_fundamental_context(args):
     if detect_market(args.symbol) != "A":
         return {"error": "fundamental_context only available for A-shares"}
     try:
-        import akshare as ak
+        from concurrent.futures import ThreadPoolExecutor
 
+        raw_sections = getattr(args, "sections", None)
+        sections = (
+            {s.strip() for s in raw_sections.split(",") if s.strip()}
+            if raw_sections
+            else {"valuation", "profitability", "growth", "dividends"}
+        )
         result = {"symbol": args.symbol}
 
-        try:
-            quote = quote_a(args.symbol)
-            result["valuation"] = {
-                "pe": quote.get("pe"),
-                "pe_basis": quote.get("pe_basis"),
-                "pb": quote.get("pb"),
-                "market_cap": quote.get("market_cap"),
-            }
-        except Exception:
-            result["valuation"] = {}
-
-        try:
-            df = _financials_a_frame(args.symbol)
-            if df is not None and len(df) >= 1:
-                r0 = df.iloc[0]
-                profitability = {
-                    "roe": _sanitize(r0.get("净资产收益率(%)")),
-                    "gross_margin": _sanitize(r0.get("销售毛利率(%)")),
-                    "net_margin": _sanitize(r0.get("销售净利率(%)")),
-                    "report_date": _sanitize(r0.get("日期")),
+        def fetch_valuation():
+            try:
+                quote = quote_a(args.symbol)
+                return {
+                    "pe": quote.get("pe"),
+                    "pe_basis": quote.get("pe_basis"),
+                    "pb": quote.get("pb"),
+                    "market_cap": quote.get("market_cap"),
                 }
-                result["profitability"] = profitability
+            except Exception:
+                return {}
 
-                if len(df) >= 2:
-                    growth = {}
-                    for field, key in [("主营业务收入增长率(%)", "revenue_yoy"), ("净利润增长率(%)", "net_income_yoy")]:
-                        v0 = r0.get(field)
-                        if v0 is not None:
-                            growth[key] = _sanitize(v0)
-                    result["growth"] = growth
-        except Exception:
-            pass
+        def fetch_financials():
+            out = {}
+            try:
+                df = _financials_a_frame(args.symbol)
+                if df is not None and len(df) >= 1:
+                    r0 = df.iloc[0]
+                    if "profitability" in sections:
+                        out["profitability"] = {
+                            "roe": _sanitize(r0.get("净资产收益率(%)")),
+                            "gross_margin": _sanitize(r0.get("销售毛利率(%)")),
+                            "net_margin": _sanitize(r0.get("销售净利率(%)")),
+                            "report_date": _sanitize(r0.get("日期")),
+                        }
+                    if "growth" in sections and len(df) >= 2:
+                        growth = {}
+                        for field, key in [
+                            ("主营业务收入增长率(%)", "revenue_yoy"),
+                            ("净利润增长率(%)", "net_income_yoy"),
+                        ]:
+                            v0 = r0.get(field)
+                            if v0 is not None:
+                                growth[key] = _sanitize(v0)
+                        out["growth"] = growth
+            except Exception:
+                pass
+            return out
 
-        try:
-            div_df = _akshare_retry(ak.stock_history_dividend_detail, symbol=args.symbol, indicator="分红")
-            if div_df is not None and not div_df.empty:
-                dividends = []
-                for _, row in div_df.head(5).iterrows():
-                    dividends.append(
-                        _clean_row(
-                            {
-                                "year": row.get("报告期"),
-                                "plan": row.get("分红方案"),
-                                "record_date": row.get("股权登记日"),
-                            }
+        def fetch_dividends():
+            try:
+                import akshare as ak
+
+                div_df = _akshare_retry(
+                    ak.stock_history_dividend_detail, symbol=args.symbol, indicator="分红", retries=0
+                )
+                if div_df is not None and not div_df.empty:
+                    dividends = []
+                    for _, row in div_df.head(5).iterrows():
+                        dividends.append(
+                            _clean_row(
+                                {
+                                    "year": row.get("报告期"),
+                                    "plan": row.get("分红方案"),
+                                    "record_date": row.get("股权登记日"),
+                                }
+                            )
                         )
-                    )
-                result["dividends"] = dividends
-        except Exception:
-            pass
+                    return dividends
+            except Exception:
+                pass
+            return None
+
+        tasks = {}
+        if "valuation" in sections:
+            tasks["valuation"] = fetch_valuation
+        if "profitability" in sections or "growth" in sections:
+            tasks["financials"] = fetch_financials
+        if "dividends" in sections:
+            tasks["dividends"] = fetch_dividends
+
+        with socket_timeout(15):
+            if len(tasks) > 1:
+                with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                    futures = {name: pool.submit(fn) for name, fn in tasks.items()}
+                    collected = {name: future.result() for name, future in futures.items()}
+            else:
+                collected = {name: fn() for name, fn in tasks.items()}
+
+        if "valuation" in collected:
+            result["valuation"] = collected["valuation"]
+        if "financials" in collected:
+            result.update(collected["financials"])
+        if collected.get("dividends") is not None:
+            result["dividends"] = collected["dividends"]
 
         return result
     except Exception as e:
@@ -4095,6 +4212,9 @@ def main():
 
     p_fund = sub.add_parser("fundamental_context")
     p_fund.add_argument("symbol")
+    p_fund.add_argument(
+        "--sections", default=None, help="Optional comma-separated sections: valuation,profitability,growth,dividends"
+    )
 
     p_zt = sub.add_parser("limit_up_pool")
     p_zt.add_argument("--date", default=None, help="Trading date in YYYYMMDD format (default: today)")

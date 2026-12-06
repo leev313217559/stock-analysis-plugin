@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _subproc import error_message, scrub_secrets, utf8_stdio
+from _subproc import error_message, http_get, http_post, scrub_secrets, utf8_stdio
 
 _SEARCH_STATE = ContextVar("search_budget", default=None)
 
@@ -66,9 +66,8 @@ def _tavily_search(query: str, max_results: int = 5) -> list[dict]:
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
         return []
-    import requests
 
-    resp = requests.post(
+    resp = http_post(
         "https://api.tavily.com/search",
         json={
             "api_key": api_key,
@@ -101,14 +100,13 @@ def _searxng_search(query: str, max_results: int = 5) -> list[dict]:
     base_urls = [u.strip().rstrip("/") for u in os.environ.get("SEARXNG_BASE_URLS", "").split(",") if u.strip()]
     if not base_urls:
         return []
-    import requests
 
     last_error = None
     last_exception = None
     responded = False
     for base in base_urls:
         try:
-            resp = requests.get(
+            resp = http_get(
                 f"{base}/search",
                 params={"q": query, "format": "json"},
                 headers={"Accept": "application/json"},
@@ -229,9 +227,7 @@ def search_comprehensive(symbol: str, name: str = None) -> dict:
 def _eastmoney_guba_heat(symbol: str) -> dict:
     """东方财富股吧热度 (public API, no auth)."""
     try:
-        import requests
-
-        resp = requests.get(
+        resp = http_get(
             "https://guba.eastmoney.com/interface/GetData.aspx",
             params={"path": "newtopic/api", "type": "gethot", "code": symbol},
             headers={"Referer": "https://guba.eastmoney.com/"},
@@ -262,11 +258,9 @@ def _xueqiu_heat(symbol: str) -> dict:
     if not token:
         return {}
     try:
-        import requests
-
         xq_symbol = f"SH{symbol}" if symbol.startswith(("6", "9", "5")) else f"SZ{symbol}"
 
-        resp = requests.get(
+        resp = http_get(
             "https://stock.xueqiu.com/v5/stock/hot_stock/info.json",
             params={"symbol": xq_symbol},
             headers={"User-Agent": "Mozilla/5.0", "Cookie": f"xq_a_token={token}"},
@@ -327,14 +321,12 @@ def get_social_sentiment(symbol: str) -> dict:
             result["note"] = "SENTIMENT_API_KEY not set; HK/US sentiment skipped."
         else:
             try:
-                import requests
-
                 headers = {"X-API-Key": api_key}
                 ticker = _adanos_ticker(symbol)
                 result["ticker"] = ticker
                 for source in ("reddit", "x", "polymarket"):
                     try:
-                        resp = requests.get(f"{api_url}/{source}/stocks/v1/stock/{ticker}", headers=headers, timeout=10)
+                        resp = http_get(f"{api_url}/{source}/stocks/v1/stock/{ticker}", headers=headers, timeout=10)
                         if resp.ok:
                             result["sources"][source] = resp.json()
                     except Exception:
@@ -371,12 +363,10 @@ def get_trending_sentiment() -> dict:
         result["note"] = "SENTIMENT_API_KEY not set; trending sentiment skipped."
     else:
         try:
-            import requests
-
             headers = {"X-API-Key": api_key}
             for source in ("reddit", "x", "polymarket"):
                 try:
-                    resp = requests.get(f"{api_url}/{source}/stocks/v1/trending", headers=headers, timeout=10)
+                    resp = http_get(f"{api_url}/{source}/stocks/v1/trending", headers=headers, timeout=10)
                     if resp.ok:
                         result["trending"][source] = resp.json()
                 except Exception:

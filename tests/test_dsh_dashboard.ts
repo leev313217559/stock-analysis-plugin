@@ -288,9 +288,12 @@ try {
     await handler.tick();
     await handler.settle();
     assert(py.maxActive() <= 4, `python concurrency ${py.maxActive()} exceeded four`);
-    assert.equal(py.calls.filter(call => call.startsWith("stock_data.py:quotes ")).length, 1, "one process serves every due quote");
+    const quoteBatches = py.calls.filter(call => call.startsWith("stock_data.py:quotes "));
+    assert.equal(quoteBatches.length, 3, "one quote process per active watchlist region (cn, us, hk)");
+    const cnQuoteBatch = quoteBatches.find(call => call.includes("600519"));
+    assert(cnQuoteBatch && cnQuoteBatch.includes("sh000001") && !cnQuoteBatch.includes("AAPL"), "CN stock and indices share one batch separate from overseas symbols");
     for (const symbol of ["sh600519", "AAPL", "00700.HK", "sh000001"]) assert.equal(quoted(py.calls, symbol), 1, `missing quote ${symbol}`);
-    assert.equal(py.timeouts.get(py.calls.find(call => call.startsWith("stock_data.py:quotes "))!), 40_000, "the batch outlives the CLI's own 30 s per-row deadline");
+    assert(quoteBatches.every(call => py.timeouts.get(call) === 40_000), "the batch outlives the CLI's own 30 s per-row deadline");
     for (const expected of [
       "stock_data.py:market_indices --region hk",
       "index_chart.py:^HSI --days 120",
@@ -298,6 +301,7 @@ try {
       "stock_data.py:market_stats",
       "trading_calendar.py:phase JP",
     ]) assert(py.calls.includes(expected), `missing ${expected}`);
+    assert.equal(py.calls.filter(call => call.startsWith("trading_calendar.py:phase ")).length, 6, "each market phase runs in its own isolated process");
     assert(!py.calls.includes("stock_data.py:market_indices --region cn"), "A-share indices use direct quotes");
     assert.equal(py.timeouts.get("stock_data.py:market_stats"), 130_000);
     const klines = py.calls.filter(call => call.startsWith("stock_data.py:klines "));
@@ -390,7 +394,7 @@ try {
     const failFile = join(temp, "fail", "watchlist.json");
     writeWatchlist(failFile, ["AAPL"]);
     let failing = false;
-    const flaky = fakePython({ fail: (_script, args) => failing && args[1] === "AAPL" });
+    const flaky = fakePython({ fail: (_script, args) => failing && (args[0] === "quote" || args[0] === "kline") && args[1] === "AAPL" });
     const failHandler = createDashboardHandler({ runPy: flaky.runPy, watchlistFile: failFile, webDir });
     await failHandler.tick();
     await failHandler.settle();
@@ -534,6 +538,12 @@ try {
     assert.equal(page.status(), 200);
     assert.match(page.body(), /股票仪表盘/);
     assert.match(page.headers()["content-type"] as string, /text\/html/);
+    assert(typeof page.headers().etag === "string", "static assets emit an ETag");
+    const cachedReq = get("/stock-analysis/");
+    cachedReq.headers["if-none-match"] = page.headers().etag as string;
+    const notModified = await call(handler, cachedReq);
+    assert.equal(notModified.status(), 304, "matching If-None-Match returns 304 without body");
+    assert.equal(notModified.body(), "");
     assert.match(page.body(), /<script src="\.\/app\.js"/, "the page loads the compiled bundle");
     assert.match(page.body(), /id="settings"/, "the page exposes the settings button");
     assert.doesNotMatch(page.body(), /id="pulse"/, "the old text breadth line is gone");
@@ -590,6 +600,27 @@ try {
     assert(warm.calls.length > 0, "the warmer starts without waiting for a page");
     resident.dispose();
     await resident.settle();
+  }
+
+  // ---------- per-market phase isolation and priority scheduling ----------
+  {
+    const phaseFile = join(temp, "phase-isolated", "watchlist.json");
+    writeWatchlist(phaseFile, ["600519"]);
+    const py = fakePython({
+      fail: (script, args) => script === "trading_calendar.py" && args[0] === "phase" && args[1] === "CN",
+    });
+    const isolated = createDashboardHandler({ runPy: py.runPy, watchlistFile: phaseFile, webDir });
+    await isolated.tick();
+    const snap = (await call(isolated, get("/stock-analysis/api/snapshot"))).json();
+    assert.equal(snap.phases.cn, null, "failing CN phase stays isolated");
+    assert.equal(snap.phases.us.phase, "post_market", "unaffected US phase still succeeds independently");
+    assert.equal(snap.phases.hk.phase, "post_market", "unaffected HK phase still succeeds independently");
+    assert(py.maxActive() <= 4, "preserves the 4-process worker limit");
+    // Priority-0 phases (6) and priority-1 CN quotes must all start before priority-2 overseas indices.
+    const firstQuoteIdx = py.calls.findIndex(c => c.startsWith("stock_data.py:quotes "));
+    const firstIndexIdx = py.calls.findIndex(c => c.startsWith("stock_data.py:market_indices "));
+    assert(firstQuoteIdx >= 0 && firstIndexIdx > firstQuoteIdx, `expected quotes (${firstQuoteIdx}) before indices (${firstIndexIdx})`);
+    isolated.dispose();
   }
 
   // ---------- package manifest ----------

@@ -68,6 +68,7 @@ If this file and an upstream README/AGENTS/doc disagree, this file and the
 | upstream #103–#107 | #103 HK market-data/Stock Connect recovery: accepted. #105 upstream AGENTS reorganization: skipped (multi-host and would overwrite our dsh-only AGENTS). #107 workflow lint/release preflight: skipped (depends on deleted upstream workflows/packaging). |
 | upstream #108 | Accepted core features: HK/US risk and sectors, macro anchors (new inline `get_macro_anchors`; tool count 76), portfolio/DCA backtest, signal/risk/SEC fixes. The dsh dashboard search API was kept; its upstream UI/layout changes were skipped to preserve our A-only/120-day dashboard. MCP/host adapter changes and TIAA fund helpers were not taken. |
 | upstream #111 | Accepted: new inline `analyze_intraday_t0` (tool count 77) and its `intraday-support-t0` skill (22 total), opt-in `liquidity_a`/`liquidity_hk` groups on `get_macro_anchors`, report `macro_liquidity` schema/templates, and the shared `JsonArgumentParser`/`socket_timeout` refactor. Host adapters, `tool_schemas.json`, `tool-calls.mjs` and upstream dashboard/UI changes were not taken. |
+| upstream #112 | Accepted: thread-local pooled HTTP (`http_get`/`http_post` with keep-alive and no response-cookie persistence), batched quotes/calendar, parallel hot-path I/O, dashboard static-asset ETag/304 and watchlist stat caching, per-region quote batches. Skipped: reintroduced Brave/Bocha/SerpAPI clients, old adanos `/sentiment/*` Bearer routes, upstream AGENTS/perf-skill guidance, and `sparkCache` UI caching that the fork does not have. |
 
 The inventory below describes the **current** state; the chronology is for
 understanding why a later upstream change may conflict.
@@ -103,7 +104,7 @@ Rules for these commits:
   a synthetic merge or use it to justify restoring skipped code.
 
 A future upstream merge should use the latest upstream tip already recorded in
-this history (`ded45ae` as of 2026-12-02, or newer once merged) as the merge
+this history (`c392714` as of 2026-12-06, or newer once merged) as the merge
 base. It must still resolve conflicts by the rules below; the synthetic merges
 only remove the misleading "behind N" state and the need to revisit the same
 skipped commits.
@@ -143,7 +144,7 @@ skipped commits.
 | Dashboard layout | Flattened index section, compact session row, exact delay badge/tooltip, index tiles, A-share-only stats panel | Keep our `dsh/web/app.ts`, `style.css` and `index.html`; port only genuinely relevant upstream fixes manually. |
 | Credentials editor | Dashboard settings modal + `/api/config`; reads/writes `$DSH_HOME/stock-analysis.env`; atomic write, mode 600, mtime conflict check, same-origin guard | Preserve endpoints, security checks and config template. Do not accept upstream path-only config changes. |
 | Version/update hint | Footer shows installed package version; npm latest check caches success for 1 h, retries after 30 s, falls back to npmmirror; header pill opens the plugin page; fork GitHub URL | Was ported from upstream with fork adaptations (#90/#100). Keep the hint, retry/fallback and fork URL; merge upstream logic only if it does not regress. |
-| Batch quotes/klines | `dsh/dashboard.ts` coalesces due quotes into one `stock_data.py quotes` process and trends into one `klines` process per region (120-bar count); per-symbol slots/backoff remain | Upstream #93/#94, already integrated with our UI. Keep both batch paths and our 120-bar count; do not revert to per-symbol `quote`/`kline` subprocesses. |
+| Batch quotes/klines | `dsh/dashboard.ts` coalesces due quotes into one `stock_data.py quotes` process per region and trends into one `klines` process per region (120-bar count); per-symbol slots/backoff remain, and static assets/watchlist use stat+ETag caching | Upstream #93/#94/#112, already integrated with our UI. Keep per-region batches, both cache paths and our 120-bar count; do not revert to per-symbol `quote`/`kline` subprocesses. |
 | Local-only security | Dashboard accepts only fixed routes/parameters; no arbitrary Python/script execution; same-origin checks | Do not add generic proxy/script endpoints while merging dashboard changes. |
 
 ### D. Python data layer, credentials and paths
@@ -154,6 +155,7 @@ skipped commits.
 | Credential file loader | `tools/_credentials.py`; loaded by `utf8_stdio()` in every CLI; `KEY=VALUE`, comments, quotes, real env wins; never log values | Preserve loader and startup call. Do not replace with host-specific credential code. |
 | Unified state paths | `tools/_cache.py`, `watchlist.py`, `signal_tracker.py`, `market_review.py` use `_paths.data_dir()` | Preserve `$DSH_HOME` resolution and env overrides. |
 | Source profiles | `tools/sources.py`: `DATA_SOURCE_PROFILE=lean` default, `full` for upstream chains; `_yf_failover` applies profile; tests default to `full` | Preserve `LEAN`, `LABEL_CAPABILITIES`, `select`/`select_for_label` and the `_yf_failover` hook. Do not flatten chains. |
+| Pooled HTTP | `tools/_subproc.py`: `http_get`/`http_post` use a thread-local keep-alive `requests.Session` with response cookies disabled; most tools call these instead of `requests.*` | Keep the helpers and their monkeypatch fallback; do not replace with per-call `requests.get/post`. |
 | Provider policy | Removed: baostock, TIAA/youzhiyouxing, Brave/Bocha/SerpAPI search clients. Kept key-gated: adanos, Xueqiu, tushare, longbridge, finnhub, alphavantage, lixinger; baidu hot-stock backstop; efinance fund-flow backstop | Do not re-add removed providers while merging. Adanos stays key-gated; Xueqiu uses `XUEQIU_TOKEN`. |
 | akshare compatibility | `_ak_any` in `stock_data.py`, `index_hist_csindex`/`index_value_csindex` in `value_data.py`, renamed calendar/spot APIs; `tests/conftest.py` aliases old CSI names for Python 3.10; `tests/test_akshare_api_compat.py` guards | Keep shims and compat test. Upstream may use a single name; resolve both names. |
 | A-share market-stats degradation | `_market_stats_a` keeps breadth when push2 `ulist`/`clist` is blocked: turnover falls back to Tencent index totals (`sh000001`, `sz399106`, `bj899050`); movers/median/samples degrade to empty/null instead of failing the dashboard card | Preserve the partial-success behavior. Do not make an optional push2 enhancement fail the whole `market_stats` request. |
@@ -254,6 +256,11 @@ reintroduce them just because an old branch/commit mentions them:
   templates and the shared parser/timeout helper. Host adapters and shared
   schema indirection were not restored. The tool only observes caller-supplied
   minute bars; it never places orders.
+- **Upstream #112 (perf/IO refactor)**: accepted pooled HTTP sessions,
+  batched quotes/calendar, parallel hot-path I/O, dashboard asset/watchlist
+  caching and per-region quote batches. Do not restore the Brave/Bocha/SerpAPI
+  clients or the old adanos `/sentiment/*` Bearer routes it reintroduced; do
+  not assume upstream `sparkCache`/section caching exists in this fork.
 
 ## 4. Upstream merge procedure
 
