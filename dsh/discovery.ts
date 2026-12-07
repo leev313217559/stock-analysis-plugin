@@ -103,6 +103,22 @@ export function createToolDiscovery(ctx: Context): (tool: {name: string; descrip
     },
   }));
 
+  // Always-visible prompt rule: the tool list is authoritative, and loading only
+  // applies to the next request. Tool descriptions alone were not enough because a
+  // model can call a remembered deferred tool without ever searching.
+  const getService = (ctx as {get?: (name: string) => unknown}).get;
+  const prompt = (typeof getService === "function" ? getService.call(ctx, "systemPrompt") : undefined) as
+    | {section?: (section: {name: string; order: number; text: string}) => () => void}
+    | undefined;
+  const registerSection = prompt?.section;
+  if (prompt && typeof registerSection === "function") {
+    ctx.effect(() => registerSection.call(prompt, {
+      name: "stock-tool-discovery",
+      order: 4800,
+      text: "股票工具使用规则：当前工具列表是权威的；按需发现模式下只有 7 个核心工具（get_quote/get_kline/get_market_indices/get_market_stats/get_market_review/get_technical_analysis/get_news）常驻。如果某个股票工具不在当前工具列表中，必须先调用 stock_tool_search 加载，不要凭记忆调用。stock_tool_search 只对下一次模型请求生效：不要在同一 assistant step 里同时调用搜索和目标工具；先单独搜索，等结果返回后在下一步再调用。dsh 重启、插件重载或恢复旧会话后，之前加载的工具可能失效，必须重新搜索。",
+    }));
+  }
+
   // `when` runs before assembly in a step, so PTC detection applies from the next step.
   ctx.on("system-prompt/assemble", async (_assembly, context, next) => {
     const result = await next();
