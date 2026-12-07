@@ -62,6 +62,8 @@ try {
   assert((await names(second)).includes("get_quote"), "core tools stay eager after search is re-enabled");
   const found = await search(first, "get_quote", 1);
   assert.equal(found.loaded[0].name, "get_quote");
+  assert.match(found.note, /NEXT model request/, "search result must warn that loading applies next step");
+  assert.match(found.note, /same assistant step/, "search result must forbid same-step use");
   assert.equal((await search(first, "stock quote", 1)).loaded[0].name, "get_quote", "a general stock keyword must not bury the requested quote capability");
   assert((await search(first, "股票回测")).loaded.some((tool: {name: string}) => tool.name === "run_backtest"), "Chinese capability terms must outrank generic stock characters");
   assert.equal((await search(first, "股票回测", 1)).loaded[0].name, "run_backtest", "generic backtest query must prefer the canonical tool");
