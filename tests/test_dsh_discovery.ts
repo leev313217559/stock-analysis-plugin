@@ -48,13 +48,9 @@ try {
     return JSON.parse(String(result.value));
   };
 
-  for (const name of ["get_quote", "get_kline", "get_market_indices", "get_market_stats", "get_market_review", "get_technical_analysis", "get_news"]) {
+  for (const name of ["get_quote", "get_kline", "get_market_indices", "get_market_stats", "get_market_review", "get_sector_rankings", "get_limit_up_pool", "get_macro_anchors", "detect_market_regime", "get_capital_flow", "get_technical_analysis", "get_news"]) {
     assert(CORE_TOOLS.has(name), `${name} must stay in the eager core set`);
   }
-  const promptText = (await ctx.systemPrompt.assemble({scope: first})).sections.map(section => section.text).join("\n");
-  assert.match(promptText, /stock_tool_search 只对下一次模型请求生效/, "the system prompt must carry the discovery reset rule");
-  assert.match(promptText, /不要在同一 assistant step 里同时调用搜索和目标工具/, "the system prompt must forbid same-step search and use");
-
   const initial = await names(first);
   for (const name of ["other_plugin", "stock_tool_search", ...CORE_TOOLS]) {
     assert(initial.includes(name), `core tool ${name} should be eager`);

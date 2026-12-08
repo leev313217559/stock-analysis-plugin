@@ -12,6 +12,11 @@ export const CORE_TOOLS = new Set([
   "get_market_indices",
   "get_market_stats",
   "get_market_review",
+  "get_sector_rankings",
+  "get_limit_up_pool",
+  "get_macro_anchors",
+  "detect_market_regime",
+  "get_capital_flow",
   "get_technical_analysis",
   "get_news",
 ]);
@@ -41,7 +46,7 @@ export function createToolDiscovery(ctx: Context): (tool: {name: string; descrip
   };
   ctx.tools.register(defineTool({
     name: SEARCH,
-    description: "搜索并加载股票分析工具。重要：本工具只把工具加载到下一次模型请求；不要在同一个 assistant step（同一批 tool call）里同时调用本工具和目标股票工具，目标工具在当步仍会返回 unknown tool。必须先用本工具单独搜索，等结果返回后，在下一步再按原名调用。当前只有 7 个常驻核心工具（get_quote/get_kline/get_market_indices/get_market_stats/get_market_review/get_technical_analysis/get_news）始终可用；其余股票工具在每次 dsh 重启、插件重载或恢复旧会话后都需要重新搜索加载，不要凭记忆直接调用未出现在当前工具列表中的股票工具。query 规则：把用户问题规范化为中文功能词；英文缩写/行话（PE、PB、ROE、MACD、13F、Form 4、ETF、PCF 等）保留英文；股票代码和工具名原样保留，不要翻译。可一次搜索多个工具名（limit 最多 20）。不会执行分析或扩大权限。",
+    description: "搜索并加载股票分析工具。重要：本工具只把工具加载到下一次模型请求；不要在同一个 assistant step（同一批 tool call）里同时调用本工具和目标股票工具，目标工具在当步仍会返回 unknown tool。必须先用本工具单独搜索，等结果返回后，在下一步再按原名调用。当前只有 12 个常驻核心工具（get_quote/get_kline/get_market_indices/get_market_stats/get_market_review/get_sector_rankings/get_limit_up_pool/get_macro_anchors/detect_market_regime/get_capital_flow/get_technical_analysis/get_news）始终可用；其余股票工具在每次 dsh 重启、插件重载或恢复旧会话后都需要重新搜索加载，不要凭记忆直接调用未出现在当前工具列表中的股票工具。query 规则：把用户问题规范化为中文功能词；英文缩写/行话（PE、PB、ROE、MACD、13F、Form 4、ETF、PCF 等）保留英文；股票代码和工具名原样保留，不要翻译。可一次搜索多个工具名（limit 最多 20）。不会执行分析或扩大权限。",
     parameters: {
       query: {type: "string", required: true, description: "工具名称或功能关键词"},
       limit: {type: "integer", description: "最多加载数量，默认5，范围1到20"},
@@ -102,22 +107,6 @@ export function createToolDiscovery(ctx: Context): (tool: {name: string; descrip
       });
     },
   }));
-
-  // Always-visible prompt rule: the tool list is authoritative, and loading only
-  // applies to the next request. Tool descriptions alone were not enough because a
-  // model can call a remembered deferred tool without ever searching.
-  const getService = (ctx as {get?: (name: string) => unknown}).get;
-  const prompt = (typeof getService === "function" ? getService.call(ctx, "systemPrompt") : undefined) as
-    | {section?: (section: {name: string; order: number; text: string}) => () => void}
-    | undefined;
-  const registerSection = prompt?.section;
-  if (prompt && typeof registerSection === "function") {
-    ctx.effect(() => registerSection.call(prompt, {
-      name: "stock-tool-discovery",
-      order: 4800,
-      text: "股票工具使用规则：当前工具列表是权威的；按需发现模式下只有 7 个核心工具（get_quote/get_kline/get_market_indices/get_market_stats/get_market_review/get_technical_analysis/get_news）常驻。如果某个股票工具不在当前工具列表中，必须先调用 stock_tool_search 加载，不要凭记忆调用。stock_tool_search 只对下一次模型请求生效：不要在同一 assistant step 里同时调用搜索和目标工具；先单独搜索，等结果返回后在下一步再调用。dsh 重启、插件重载或恢复旧会话后，之前加载的工具可能失效，必须重新搜索。",
-    }));
-  }
 
   // `when` runs before assembly in a step, so PTC detection applies from the next step.
   ctx.on("system-prompt/assemble", async (_assembly, context, next) => {
