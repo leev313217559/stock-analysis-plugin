@@ -20,7 +20,7 @@
 
 ## 安装
 
-需要本机有 **Python ≥ 3.10**。
+需要 **DSH 0.3.0-rc.2 及以上**，本机有 **Python ≥ 3.10**。
 
 ```bash
 dsh plugin --profile <profile> add dsh-stock-analysis

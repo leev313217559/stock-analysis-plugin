@@ -70,6 +70,9 @@ Hard rules:
   `tools/tool_schemas.json`, or their tests/docs/workflows.
 - Keep tool definitions **inline** in `dsh/index.ts` (currently 77 tools) with
   inline `keywords`. Do not adopt upstream's shared schema indirection.
+- Keep `dsh/discovery.ts` on the DSH 0.3 `AgentToolRegistry` API and keep
+  `dsh/package.json` `engines.dsh` current; do not restore the removed 0.2.x
+  `when`/`resolve`/`schemas` discovery hooks.
 - Keep the fork dashboard, not upstream's: A-share breadth only, no HK/US
   breadth or `#pulse`; 120-day watchlist/index charts + intraday/MA/volume/
   OHLC; settings editor; version hint; batch quotes/klines. Do not replace
@@ -106,7 +109,9 @@ Things that are easy to undo by accident. File-level conflict rules stay in
   and `.venv` are symlinks listed in `.git/info/exclude`. Do not move or rename
   the repo; do not `git clean -xdf` (`dist/` and `.venv/` are ignored build
   state).
-- The plugin entry is the built `dsh/dist/index.js`. After editing `dsh/*.ts`
+- The plugin requires DSH 0.3.0-rc.2+ (`engines.dsh`) and uses the
+  `AgentToolRegistry` discovery API; `register(tool, {when})`, `tools.resolve()`
+  and `schemas()` from 0.2.x are gone. After editing `dsh/*.ts`
   or the dashboard, run `npm run build:dsh` and restart/reload dsh, otherwise
   the old bundle keeps running. Python tools are spawned per call, so
   `tools/*.py` changes apply immediately.

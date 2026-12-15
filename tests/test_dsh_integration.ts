@@ -53,6 +53,7 @@ const execCalls: { script: string; args: string[] }[] = [];
 const jiti = createJiti(fileURLToPath(import.meta.url), {
   alias: {
     "@deepseek-ai/dsh-tools": join(here, "_stubs/dsh-tools.ts"),
+    "@deepseek-ai/dsh-tools/pipeline": join(here, "_stubs/dsh-tools.ts"),
   },
 });
 

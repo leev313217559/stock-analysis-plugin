@@ -1,6 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
-import { defineTool, type ToolRegistrationOptions } from "@deepseek-ai/dsh-tools";
-import type {} from "@deepseek-ai/dsh-system-prompt";
+import { defineTool, type ToolDefinition } from "@deepseek-ai/dsh-tools";
+import { AgentToolRegistry } from "@deepseek-ai/dsh-tools/pipeline";
+import type { Agent } from "@deepseek-ai/dsh-agent";
 
 const SEARCH = "stock_tool_search";
 // High-frequency tools stay eager so a model mistake (searching the wrong name)
@@ -21,13 +22,27 @@ export const CORE_TOOLS = new Set([
   "get_news",
 ]);
 
-// Returns the per-tool registration option; stock tools stay hidden per agent until searched.
-export function createToolDiscovery(ctx: Context): (tool: {name: string; description: string}, keywords: readonly string[]) => ToolRegistrationOptions | undefined {
-  if (typeof ctx.tools.resolve !== "function" || ctx.tools.get(SEARCH)) return () => undefined;
+// Registers each stock tool and returns its disposer. Core tools go straight to
+// ctx.tools; deferred tools live in one AgentToolRegistry whose per-Agent set is
+// updated on agent creation, search and PTC/disabled-search fallback.
+export function createToolDiscovery(ctx: Context): (tool: ToolDefinition, keywords: readonly string[]) => () => void {
+  // Older/fake contexts without the 0.3 registry API keep the full catalog.
+  if (typeof (ctx.tools as {include?: unknown}).include !== "function"
+    || typeof ctx.tools.getAll !== "function"
+    || typeof ctx.tools.get !== "function"
+    || ctx.tools.get(SEARCH)) {
+    return (tool) => ctx.tools.register(tool);
+  }
   const names = new Map<string, string>();
   const keywordMap = new Map<string, readonly string[]>();
   const aliasIndex = new Map<string, Set<string>>();
   const loaded = new WeakMap<object, Set<string>>();
+  const deferred = new Set<string>();
+  const registry = new AgentToolRegistry();
+  ctx.tools.include(registry);
+  const agents = (ctx as {get?: (name: string) => unknown}).get?.("agents") as
+    | {get?: (id: never) => Agent | undefined; list?: () => Agent[]}
+    | undefined;
   const indexKeywords = (name: string, keywords: readonly string[]) => {
     for (const raw of keywords) {
       const alias = raw.trim().toLowerCase();
@@ -37,12 +52,25 @@ export function createToolDiscovery(ctx: Context): (tool: {name: string; descrip
       tools.add(name);
     }
   };
-  const ptc = new WeakSet<object>();
-  // Search restricted away, or a PTC SDK presentation: expose the full catalog and reset loading.
-  const active = (agent: object) => {
-    if (ctx.tools.get(SEARCH, agent as never) && !ptc.has(agent)) return true;
-    loaded.delete(agent);
-    return false;
+  const searchVisible = (agent: object) => {
+    try {
+      return ctx.tools.get(SEARCH, agent as never) !== undefined;
+    } catch {
+      return false;
+    }
+  };
+  /** Give one Agent exactly the deferred tools it may see right now. */
+  const sync = (agent: object) => {
+    let visible: string[];
+    if (!searchVisible(agent)) {
+      // PTC SDK presentation or a host that restricted stock_tool_search:
+      // expose the full catalog; host restrictions still apply above us.
+      loaded.delete(agent);
+      visible = [...deferred];
+    } else {
+      visible = [...(loaded.get(agent) ?? [])].filter(name => deferred.has(name));
+    }
+    registry.set(agent as Agent, visible);
   };
   ctx.tools.register(defineTool({
     name: SEARCH,
@@ -63,8 +91,21 @@ export function createToolDiscovery(ctx: Context): (tool: {name: string; descrip
       }
       if (!exec.agent) return JSON.stringify({error: "Tool discovery is unavailable for this agent; use its directly exposed tools"});
       const agent = exec.agent;
+      // The root's getAll applies the viewing scope's restrictions. Temporarily
+      // list every deferred tool so a denied tool is filtered even though it is
+      // not (yet) offered to this Agent.
+      let allowed: Set<string> | undefined;
+      if (searchVisible(agent)) {
+        const current = [...(loaded.get(agent) ?? [])].filter(name => deferred.has(name));
+        try {
+          registry.set(agent, [...deferred]);
+          allowed = new Set(ctx.tools.getAll(agent).map(tool => tool.name));
+        } finally {
+          registry.set(agent, current);
+        }
+      }
       const candidates = [...names]
-        .filter(([name]) => ctx.tools.get(name, agent))
+        .filter(([name]) => allowed === undefined || allowed.has(name))
         .map(([name, description]) => {
           const keywords = keywordMap.get(name) ?? [];
           const keywordText = keywords.join(" ").toLowerCase();
@@ -101,6 +142,7 @@ export function createToolDiscovery(ctx: Context): (tool: {name: string; descrip
       const set = loaded.get(agent) ?? new Set<string>();
       for (const {tool} of matches) set.add(tool.name);
       loaded.set(agent, set);
+      sync(agent);
       return JSON.stringify({
         loaded: matches.map(({tool}) => tool),
         note: "Loaded tools become callable only in the NEXT model request. Do not call them in the same assistant step as this search; wait for this result, then issue the target tool call in the next step.",
@@ -108,21 +150,23 @@ export function createToolDiscovery(ctx: Context): (tool: {name: string; descrip
     },
   }));
 
-  // `when` runs before assembly in a step, so PTC detection applies from the next step.
-  ctx.on("system-prompt/assemble", async (_assembly, context, next) => {
-    const result = await next();
-    if (context.scope) {
-      if (result.sections.some(section => section.name === "tools:sdk")) ptc.add(context.scope);
-      else ptc.delete(context.scope);
-    }
-    return result;
+  const syncAll = () => {
+    for (const agent of agents?.list?.() ?? []) sync(agent);
+  };
+  ctx.on("agent/created", ({agent}) => { sync(agent); return undefined; });
+  ctx.on("agent/pre-step", async ({agent}, next) => {
+    sync(agent);
+    return next();
   });
+  syncAll();
 
-  return ({name, description}, keywords) => {
+  return (tool, keywords) => {
+    const {name, description} = tool;
     names.set(name, description);
     keywordMap.set(name, keywords);
     indexKeywords(name, keywords);
-    if (CORE_TOOLS.has(name)) return undefined;
-    return {when: ({agent}) => !active(agent) || (loaded.get(agent)?.has(name) ?? false)};
+    if (CORE_TOOLS.has(name)) return ctx.tools.register(tool);
+    deferred.add(name);
+    return registry.register(tool);
   };
 }

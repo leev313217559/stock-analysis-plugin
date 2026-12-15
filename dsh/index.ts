@@ -152,7 +152,7 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
       execute: (args: unknown, exec: Parameters<typeof toolDefinition.execute>[1]) =>
         callSignal.run(exec?.signal, () => toolDefinition.execute(withoutNulls(args), exec)),
     };
-    return ctx.tools.register(tool, discovery?.(tool, keywords));
+    return discovery ? discovery(tool, keywords) : ctx.tools.register(tool);
   };
   register(
     pyTool({

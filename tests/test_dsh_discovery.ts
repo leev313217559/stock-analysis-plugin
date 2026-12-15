@@ -3,22 +3,27 @@ import { readFileSync } from "node:fs";
 import { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import SkillRegistry from "@deepseek-ai/dsh-skill";
+import { SessionDataService } from "@deepseek-ai/dsh-session-data";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime, { defineTool } from "@deepseek-ai/dsh-tools";
-import * as NativeExecutor from "@deepseek-ai/dsh-tool-executor-native";
+import * as NativeRegistry from "@deepseek-ai/dsh-tool-registry-native";
 import { ToolCallId } from "@deepseek-ai/dsh-llm";
 import * as stockPlugin from "../dsh/index.js";
 import { CORE_TOOLS } from "../dsh/discovery.js";
 
 const ctx = new Context();
+await (ctx.plugin as unknown as (plugin: unknown) => Promise<unknown>)(SessionDataService);
+await ctx.plugin(SessionProjectionRegistry);
 await ctx.plugin(SystemPrompt);
 await ctx.plugin(ToolRuntime);
-await ctx.plugin(NativeExecutor);
+await ctx.plugin(NativeRegistry);
 await ctx.plugin(SkillRegistry);
 const plugin = await ctx.plugin(stockPlugin);
+const tools = ctx.get("tools") as typeof ctx.tools;
 try {
-  ctx.tools.register(defineTool({
+  tools.register(defineTool({
     name: "other_plugin", description: "Unrelated tool", parameters: {},
     output: {schema: {type: "string"}, render: (_args, value) => [{type: "text", text: value}]},
     async execute() { return "other"; },
@@ -29,18 +34,20 @@ try {
   await ctx.plugin({name: "discovery-test-scopes", inject: ["tools"], apply(inner: Context) { scopeOwner = inner; }});
   const firstScope = createScope(scopeOwner, first);
   const secondScope = createScope(scopeOwner, second);
-  const step = (scope: object) => ctx.tools.resolve({agent: scope as Agent, modelSelection: {provider: "p", model: "m"} as never, signal: new AbortController().signal});
-  const names = async (scope: object) => {
-    const toolSet = await step(scope);
-    try { return (await ctx.systemPrompt.assemble({scope, toolSet})).tools.map(tool => tool.name); } finally { toolSet.dispose(); }
-  };
+  const names = async (scope: object) =>
+    (await ctx.systemPrompt.assemble({scope: scope as never})).tools.map(tool => tool.name);
   const call = async (scope: object, name: string, args: object) => {
-    const toolSet = await step(scope);
-    try {
-      const batch = await ctx.tools.execute({calls: [{type: "tool-call", id: ToolCallId(name), name, arguments: JSON.stringify(args)}],
-        agent: scope as Agent, toolSet, signal: new AbortController().signal});
-      return batch.results[0].result;
-    } finally { toolSet.dispose(); }
+    const batch = await tools.execute({
+      calls: [{type: "tool-call", id: ToolCallId(name), name, arguments: JSON.stringify(args)}],
+      agent: scope as Agent, signal: new AbortController().signal,
+    });
+    return batch.results[0].result;
+  };
+  const preStep = async (scope: object) => {
+    await ctx.waterfall(scope as never, "agent/pre-step", {
+      agent: scope as Agent, messages: [], turn: 0, step: 0,
+      signal: new AbortController().signal, modelSelection: {provider: "p", model: "m"} as never,
+    }, async () => ({kind: "continue"} as never));
   };
   const search = async (scope: object, query: string, limit = 5) => {
     const result = await call(scope, "stock_tool_search", {query, limit});
@@ -56,7 +63,7 @@ try {
     assert(initial.includes(name), `core tool ${name} should be eager`);
   }
   assert(!initial.includes("get_financials"), "non-core tools stay search-gated");
-  const disabledAtStartup = secondScope.ctx.tools.restrict({deny: ["stock_tool_search"]});
+  const disabledAtStartup = (secondScope.ctx.get("tools") as typeof ctx.tools).restrict({deny: ["stock_tool_search"]});
   assert((await names(second)).includes("get_quote"), "unavailable search at startup keeps stock tools exposed");
   disabledAtStartup();
   assert((await names(second)).includes("get_quote"), "core tools stay eager after search is re-enabled");
@@ -72,7 +79,7 @@ try {
   assert((await names(first)).includes("get_financials"));
   assert(!(await names(second)).includes("get_financials"), "loading must remain agent-local");
 
-  firstScope.ctx.tools.restrict({deny: ["get_financials"]});
+  (firstScope.ctx.get("tools") as typeof ctx.tools).restrict({deny: ["get_financials"]});
   const financials = await search(first, "财务");
   assert(!financials.loaded.some((tool: {name: string}) => tool.name === "get_financials"), "search cannot bypass permission restrictions");
   const chinese = await search(second, "财务");
@@ -109,19 +116,14 @@ try {
   assert.deepEqual((await search(first, "nonexistent_zzzzz")).loaded, []);
   assert.equal(typeof (await search(first, "get_quote", 0)).error, "string");
 
-  const blockSearch = firstScope.ctx.tools.restrict({deny: ["stock_tool_search"]});
+  const blockSearch = (firstScope.ctx.get("tools") as typeof ctx.tools).restrict({deny: ["stock_tool_search"]});
+  await preStep(first);
   const fallback = await names(first);
   assert(fallback.includes("run_backtest"), "disabled search must restore the stock catalog");
   assert(!fallback.includes("get_financials"), "fallback must preserve permission restrictions");
   blockSearch();
+  await preStep(first);
   assert(!(await names(first)).includes("get_financials"), "re-enabled discovery starts with an empty loaded set");
-  const disposePtc = ctx.on("system-prompt/assemble", async (_assembly, _context, next) => {
-    const assembly = await next();
-    return {...assembly, sections: [...assembly.sections, {name: "tools:sdk", order: 0, text: "sdk", interpolate: false} as never]};
-  });
-  await names(first); // the PTC SDK section is observed by assembly, after this step's activation
-  assert((await names(first)).includes("run_backtest"), "PTC presentation keeps the host-owned catalog");
-  disposePtc();
   await firstScope.dispose();
   await secondScope.dispose();
 } finally {
@@ -130,14 +132,17 @@ try {
 }
 
 const eager = new Context();
+await (eager.plugin as unknown as (plugin: unknown) => Promise<unknown>)(SessionDataService);
+await eager.plugin(SessionProjectionRegistry);
 await eager.plugin(SystemPrompt);
 await eager.plugin(ToolRuntime);
-await eager.plugin(NativeExecutor);
+await eager.plugin(NativeRegistry);
 await eager.plugin(SkillRegistry);
 await eager.plugin(stockPlugin, {toolDiscovery: false});
+const eagerTools = eager.get("tools") as typeof eager.tools;
 try {
-  assert.equal(eager.tools.schemas().length, 77);
-  assert.equal(eager.tools.get("stock_tool_search"), undefined);
+  assert.equal(eagerTools.getAll().length, 77);
+  assert.equal(eagerTools.get("stock_tool_search"), undefined);
   assert.equal((await eager.systemPrompt.assemble({scope: {}})).tools.length, 77);
 } finally { await eager.fiber.dispose(); }
 console.log("dsh discovery: scoped loading, Chinese search, permissions, fallback, and real Python round-trip passed");
