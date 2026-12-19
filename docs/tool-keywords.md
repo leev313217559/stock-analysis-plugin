@@ -3,17 +3,20 @@
 > 此文件由 `node scripts/export-tool-keywords.mjs` 从 `dsh/index.ts` 生成，**不是源数据**。
 > 关键词的唯一维护点是每个工具定义中的 `keywords` 字段；不要直接编辑本文件。
 
-共 77 个工具。
+共 83 个工具。
 
 | 工具 | 关键词 |
 |---|---|
 | `analyze_disclosure_changes` | 公告对比、财报对比、公告变更、财报差异、文本对比、披露变化、disclosure diff、filing comparison、10-K变化、同比变化、环比变化、公告前后、财报变脸、会计变更 |
+| `analyze_earnings_revisions` | 盈利预期、盈利修正、EPS修正、一致预期、财报超预期、earnings revisions、EPS revision、earnings surprise、盈利预测变化、预期差 |
 | `analyze_event_study` | 事件研究、事件驱动、超额收益、事件窗口、基准比较、event study、abnormal return、CAR、事件冲击、公告后走势、业绩后表现、利好利空、窗口收益 |
 | `analyze_intraday_t0` | 分时承接、做T、T0、底仓T0、VWAP、回踩、支撑、分钟K线、逐笔、主动买卖、分时回放、intraday、T+0、replay、minute bars、support hold |
 | `analyze_pattern` | K线形态、技术形态、十字星、锤子线、吞没形态、启明星、黄昏星、双底、形态识别、candlestick pattern、反转形态、早晨之星、缺口、红三兵、岛形反转 |
+| `analyze_portfolio_lookthrough` | 持仓穿透、ETF穿透、基金持仓、底层持仓、重叠持仓、lookthrough、look-through、portfolio overlap、穿透分析、基金穿透 |
 | `analyze_portfolio_risk` | 组合风险、持仓风险、压力测试、集中度、汇率敞口、行业敞口、portfolio risk、stress test、组合回撤、行业集中、相关性、风险敞口、VaR、压力情景 |
 | `analyze_position_context` | 持仓分析、持仓成本、浮盈浮亏、止损距离、止盈止损、仓位建议、position context、PnL、套牢、回本、补仓、减仓、加仓、盈亏比、成本线 |
 | `analyze_trend_strategy` | 趋势策略、月度轮动、右侧交易、趋势跟踪、动量策略、trend strategy、momentum、趋势股、月线、动量、持有、退出、右侧 |
+| `attribute_portfolio_return` | 组合归因、收益归因、行业配置、选股收益、汇率、费用、portfolio attribution、return attribution、Brinson、配置效应、选择效应 |
 | `backtest_rotation_allocation` | 行业轮动回测、配权回测、轮动配权、等权比较、rotation backtest、allocation backtest、行业轮动、资金分配、等权配置、轮动策略、配权 |
 | `build_watchlist_context` | 自选股上下文、自选股日报、批量摘要、watchlist context、next tools、自选股摘要、盘前、盘后、批量自选 |
 | `calculate_dcf_valuation` | DCF、现金流折现、内在价值、FCFF、WACC、永续增长、企业价值、股权价值、discounted cash flow、intrinsic value |
@@ -27,9 +30,12 @@
 | `detect_anomaly` | 异动、异常检测、放量异动、涨跌停异动、突破、技术异动、anomaly、unusual move、放量、缩量、超买、超卖、资金异动 |
 | `detect_market_regime` | 市场状态、大盘趋势、震荡、高波动、市场阶段、regime、market trend、牛市、熊市、择时、仓位建议、市场温度 |
 | `diagnose_data_sources` | 数据源诊断、数据源排查、provider、缺数据、接口报错、diagnose、data source、报错、token、配置、接口、环境、检查 |
+| `estimate_strategy_capacity` | 策略容量、资金容量、流动性瓶颈、冲击成本、参与率、capacity、market impact、strategy capacity、成交额容量 |
+| `evaluate_factor` | 因子评估、因子有效性、IC、RankIC、分层收益、横截面因子、factor evaluation、factor IC、quantile returns、因子测试 |
 | `evaluate_signal` | 信号胜率、技术信号、历史准确率、信号评估、signal accuracy、backtest signal、胜率、历史表现、金叉、死叉、突破 |
 | `evaluate_signals` | 评估信号、到期信号、目标价命中、止损命中、signal evaluation、target hit、目标价、止损、收益、复盘、胜率 |
 | `extract_article` | 正文提取、文章提取、PDF提取、公告全文、网页正文、extract article、full text、全文、研报、网页、链接 |
+| `find_similar_periods` | 历史相似行情、相似区间、相似走势、历史形态匹配、相似周期、similar periods、similar market periods、历史类比、路径相似 |
 | `get_announcements` | 公告、披露、巨潮、SEC公告、8-K、10-K、年报、季报、filing、announcement、最新公告、公告查询、巨潮资讯、财报公告、业绩公告、港股公告、HKEX |
 | `get_capital_flow` | 资金流、主力资金、超大单、大单、净流入、板块资金流、capital flow、money flow、资金流向、主力动向、抢筹、出逃、大单净额、资金进出、净卖出、smart money |
 | `get_cds_index` | CDS、信用风险、信用利差、CDX、iTraxx、信用违约互换、credit spread、credit risk、民企CDS、高等级CDS |

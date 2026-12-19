@@ -11,6 +11,13 @@
 
 ## 公告财报比较：analyze_disclosure_changes
 
+财务质量检查时传 `financial_quality=true`。先核实前后为同一企业相邻且等长的可比期间，每项 metric 的 unit 写明币种和金额单位，basis 统一标明期间类型、会计口径和合并范围。保留原始 source，缺失或口径不符的指标返回 null。使用以下指标名：
+
+- `cash_conversion` = operating_cash_flow / net_income，仅净利润为正时计算。
+- `accruals_to_avg_assets` = (net_income − operating_cash_flow) / 两期 total_assets 均值。使用合并净利润，避免混用归母口径。
+- `receivables_growth_minus_revenue_pp` = accounts_receivable 增速减 revenue 增速，单位为百分点，两项基期均需为正。结合账期和季节性解释。
+- `cash_to_debt_due_12m` = unrestricted_cash / debt_due_12m，分母为未来十二个月到期的有息债务本金，须为正。不可拿货币资金和总债务代填。结合 [支付时间表](mehrling.md) 核对期内缺口。以上比值均为小数，指标异常只提示进一步核查。
+
 传 `previous/current`，每项 `{text, source, period, metrics}`；正文上限200000字符，metrics 形状同上（可为空），`max_changes` 默认30、上限100。
 
 先查询原始公告；HTML/PDF 可用 extract_article，默认3000字符。用于披露比较时按所需正文设置 max_chars（上限200000）并检查 truncated；truncated=true 不能当作全文。无文本层的 PDF 仍需宿主 OCR 或用户提供，MUST NOT 把标题、链接或搜索摘要冒充全文。缺少正文时仍可分析已核实的财务指标，但不要调用要求正文的比较工具。
@@ -55,6 +62,8 @@ A/港/美股可先调用 `get_financials(symbol, annual=true, periods=5, include
 
 必需 `currency,units,base_revenue,revenue_growth,operating_margin,tax_rate,sales_to_capital,wacc,terminal_growth,terminal_wacc,terminal_roic,diluted_shares`。逐年数组长度相同且为1..10年；比例均为小数。可选 `cash,debt,minority_interests,nonoperating_assets,other_claims,current_price`。所有金额和股数口径一致。
 
+反向估值传 `reverse=true` 和同币种正数 `current_price`。保留原正向估值，另返回 `reverse_dcf`。固定预测年数、各年利润率、税率、资本效率、折现率及终值假设，求能解释现价的恒定年营收增速。growth_rates 为小数，范围沿用正向模型的 −99% 到 1000%。仅在 unique 时报告单一数值。multiple 列出所有通过回算的解，no_solution 表示区间内未找到可验证解，indeterminate 表示无法从价格识别增速。数值求根可能无法区分极接近的解。不得把隐含增速当作一致预期。
+
 工具按达摩达兰 FCFF 口径计算：税后营业利润减去收入增量/销售资本比得到FCFF，终值再投资率为 `terminal_growth/terminal_roic`。输出企业价值、股权价值、每股价值、终值占比和 3x3 终值 WACC/增长敏感性。它不估计 WACC、ERP、国家风险、β或行业销售资本比，也不处理期权、租赁、金融企业和失败概率。结果是假设驱动估值，MUST NOT 当作买卖信号。
 
 ## 事件研究：analyze_event_study
@@ -86,3 +95,54 @@ MUST 核实完整交易日、复权、币种和股息处理。工具无法从缺
 传 `previous/current` JSON对象；嵌套字典按JSON Pointer输出变化，数组按整体比较。批量股票应先以symbol构造字典，时间戳/采集耗时等机械字段先按需求排除，避免无意义变化。
 
 状态为added/removed/changed/unavailable/recovered。null 或包含error的对象表示不可用；removed只表示键从输入消失，MUST NOT 自动解释为退市、卖出或业务事件。缺少历史输入时仅做当前分析；持久化、调度及通知由宿主负责。
+
+## 组合与量化研究
+
+权重、参与率和收益均用小数，5% 输入 0.05。日期为 YYYY-MM-DD。相似行情与因子研究中，若日线带 adjusted 字段，必须与 price_basis 一致。指数请使用插件已识别的市场代码。价格、成交金额与本金使用同一币种和单位。检查数据时间、市场与来源，跨市场先换汇、统一交易日，缺失不填零。基金披露的 weight_pct 要除以 100。以下命令复用 `python tools/stateless_analysis.py <命令> --input <请求文件>`，文件只含工具参数。
+
+### 单期收益归因 attribute_portfolio_return（attribution）
+
+传 sectors 数组，每行 sector、weight、benchmark_weight、return_local、benchmark_return 和可选 fx_return。使用同一期间的期初权重，两套各合计 1，现金单列。基准行业收益与组合当地收益应采用相同的汇率处理口径，此处只将组合的汇率影响单列。默认汇率变动及 cost_return 为零。费用以正数传入。配置贡献等于行业超配比例乘该行业相对基准整体的超额收益。选择贡献以组合权重计算，含交互项。汇率贡献以当地收益后的价值计算。提供 actual_return 后报告实际净收益减模型结果的 residual。期间有现金流或调仓先分段，禁止直接相加多期贡献。
+
+### 单层持仓穿透 analyze_portfolio_lookthrough（lookthrough）
+
+positions 每项含 symbol、weight，总和为 1。直持不填 holdings，基金必须提供披露日期 as_of 和 holdings 数组，每项 symbol、weight，按基金净值计。可从 get_etf_details 提取披露持仓，不能用指数成分代替。空数组表示全部未知。按来源汇总重叠，披露不完整时保留 undisclosed_weight。不同披露日的合计只能视为估算。嵌套基金停在第一层。
+
+### 盈利预期变化 analyze_earnings_revisions（revisions）
+
+查询市场预期先用 `get_financials(symbol, include_consensus=true)`。按 consensus.estimates 中的 source、period、metric 分列 mean、count、currency、basis 和 as_of。Yahoo 0q/+1q、0y/+1y 为当前/下一财季、当前/下一财年，trend 是同一期间较早的 EPS 预测值。同花顺 FY 年度净利润已换算为元。不要跨来源合并样本或把相对期间直接当作确定的财报期。
+
+A 股按来源分列。米筐 rqdata 提供年度预测，snapshot_date 是交易日，as_of 包含已知入库延迟。unit=provider_native 的金额须先核实数量级。Tushare method=reconstructed 是过去 180 天各机构最新研报的等权均值，须标注重建、样本数和日期，不能冒充历史一致预期快照。只有重建样本时仅报告相对研报样本的偏差，不作为 `kind=consensus`。两者均不得用全年数比较单季业绩。
+
+核对 A 股和美股历史预期时用 `get_financials(symbol, consensus_as_of="YYYY-MM-DD")`，截止日至少早于首次公告一天。仅 consensus 受截止日约束。选匹配的财季或财年，使用行内 as_of，禁止把 fetched_at、截止日或报告期末代作快照日。各指标日期不同时分开比较。adjusted EPS 不可直接与 GAAP EPS 比较。展示 Fiscal.ai 结果须附 [Data provided by Zacks Investment Research, Inc., www.zacksdata.com](https://www.zacksdata.com)。日期不明、历史缺失或口径无法确认时不判断超预期。
+
+财报超预期用 `mode="surprise"`。例：
+
+```json
+{
+  "mode":"surprise","period":"FY2025Q4","currency":"USD",
+  "previous":{"symbol":"AAPL","period":"FY2025Q4","currency":"USD","basis":"GAAP diluted","kind":"consensus","source":"fixture:archive","date":"2025-10-28","eps":2},
+  "current":{"symbol":"AAPL","period":"FY2025Q4","currency":"USD","basis":"GAAP diluted","kind":"actual","source":"fixture:release","date":"2025-10-29","eps":2.3}
+}
+```
+
+两侧传同一组 eps、revenue 或两者。传营收需两侧提供一致的 revenue_unit。日期为预期快照日和首次公告日，精确到日，拒绝同日或事后快照。逐项返回实绩减预期的差额、方向和 surprise_pct（差额除以预期绝对值乘 100，预期为零时百分比为 null）。示例仅为假设。宿主须核实历史一致预期出处、拆股调整及会计口径，工具只校验所传字段。只有报告期、最新预测或事后回填值时，明确缺少公告前快照，不能判断是否超预期。
+
+默认 `mode="revision"`。传同一标的 period、currency 和 previous、current 两份 {date,eps,price}。两份快照可附 symbol，若都提供必须指向同一证券。使用同财年的历史预测快照，核对机构样本和拆股口径，禁止用已实现利润替代预测。先固定旧市盈率更新 EPS，再按新 EPS 更新市盈率，两个 contribution 相加为价格收益。旧 EPS 非正时不算增长率，任一期非正时不拆估值。
+
+### 策略容量 estimate_strategy_capacity（capacity）
+
+传 capital、participation、可选 days（默认 1）和 trades。每行 symbol、delta_weight、turnover。后者为执行前逐日成交金额数组，保留真实零成交日，禁止用换手率或成交股数。单票容量等于日均成交额乘参与率和天数再除以权重变化绝对值，组合取最小值。零流动性对应容量 0，所需天数未知。此为静态估计，未模拟冲击成本与排队。
+
+### 历史相似行情 find_similar_periods（similarity）
+
+传 window、horizon、可选 top（默认 5）。离线传价格数组 prices（每行 date、close）和 price_basis。在线改传 symbol、start_date、end_date。用最新 window 个日收益率作为查询，按均方根距离从小到大选不重叠片段，同距离优先较早片段，后续 horizon 根的收益截止日严格早于查询起点。核对实际 query_end。只比较价格路径，未控制市场环境。样本均值不等于未来期望。
+
+### 横截面因子 evaluate_factor（factor）
+
+传 factor（momentum、reversal 或 volatility）、lookback、horizon、groups。离线传同市场 datasets，每项 symbol、price_basis、bars（每行 date、close），先裁剪到研究区间。在线改传同市场 symbols、start_date、end_date。保留足够回看和未来样本。两种输入互斥。复权口径不明时先核实。
+
+按日期并集每隔 horizon 根观察一次，使用截至当天的区间收益、相反数或日收益总体标准差。历史窗口不完整的股票当期不参与。按得分从低到高分组，并列用平均秩。IC 为因子与后续收益的 Pearson 相关，RankIC 对秩计算。任一入组股票缺少期末价时，该组收益与当期相关性为空。空组或常量导致的未定义项保留 null。报告各期 n、missing_forward、有效期数及覆盖范围。spread 为最高组减最低组，未扣费。注意幸存者偏差、停牌和样本选择，不能直接当成可交易策略。
+
+
+研究开始前固定历史股票池、方向、回看期、horizon、分组数及训练与样本外日期。分别调用 evaluate_factor，各段独立留足回看和远期区间，确保训练标签不跨入验证段。比较 mean_group_returns 的单调性、group_samples、IC 和 RankIC 的方向与稳定性。各组只对有值的期间等权平均，样本不齐时不能用两个均值相减代替 mean_spread。若只有当下名单或全样本结果，披露局限，不宣称样本外有效。除非用户明确要求，禁止遍历参数挑选最佳结果。只有交易规则可由现有 DSL 完整表达时才用 run_backtest 或 validate_backtest，否则标明可交易性尚未验证。

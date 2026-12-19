@@ -12,7 +12,8 @@ from difflib import SequenceMatcher
 from fractions import Fraction
 from pathlib import Path
 
-from _subproc import JsonArgumentParser, utf8_stdio
+from _stock_codes import _canonical_symbol, detect_market
+from _subproc import JsonArgumentParser, json_safe, utf8_stdio
 
 
 class RawNumber(float):
@@ -221,6 +222,12 @@ def dcf(p):
         raise ValueError("terminal_wacc must exceed terminal_growth and terminal_growth must not exceed terminal_roic")
     claims = {key: number(p.get(key, 0), key, 0) for key in ("cash", "debt", "minority_interests", "other_claims")}
     nonoperating = number(p.get("nonoperating_assets", 0), "nonoperating_assets", 0)
+    reverse = p.get("reverse", False)
+    if not isinstance(reverse, bool):
+        raise ValueError("reverse must be boolean")
+    if reverse:
+        # In x = 1 + constant growth, year t revenue is base_revenue * x**t.
+        terms = [[] for _ in range(years + 1)]
     projections, discount, pv_fcff = [], 1, 0
     for year, (rate, margin, tax, wacc) in enumerate(zip(growth, margins, taxes, waccs), 1):
         previous, revenue = revenue, revenue * (1 + rate)
@@ -230,6 +237,10 @@ def dcf(p):
         fcff = nopat - reinvestment
         discount *= 1 + wacc
         present_value = fcff / discount
+        if reverse:
+            capital = p["base_revenue"] / sales_to_capital / discount
+            terms[year - 1].append(capital)
+            terms[year].extend((p["base_revenue"] * margin * (1 - tax) / discount, -capital))
         pv_fcff += present_value
         projections.append(
             {
@@ -244,8 +255,8 @@ def dcf(p):
             }
         )
 
-    def value(terminal_wacc_value, terminal_growth_value):
-        terminal_nopat = revenue * (1 + terminal_growth_value) * margins[-1] * (1 - taxes[-1])
+    def value(terminal_wacc_value, terminal_growth_value, final_revenue=revenue):
+        terminal_nopat = final_revenue * (1 + terminal_growth_value) * margins[-1] * (1 - taxes[-1])
         reinvestment_rate = terminal_growth_value / terminal_roic
         terminal_fcff = terminal_nopat * (1 - reinvestment_rate)
         terminal_value = terminal_fcff / (terminal_wacc_value - terminal_growth_value)
@@ -273,7 +284,7 @@ def dcf(p):
                     "value_per_share": value(wacc_value, growth_value)[5] / shares if valid else None,
                 }
             )
-    return {
+    result = {
         "currency": text(p["currency"], "currency"),
         "units": text(p["units"], "units"),
         "valuation": {
@@ -306,6 +317,52 @@ def dcf(p):
         "warnings": [
             "Input-driven valuation, not a forecast or trade signal. Amounts and shares must use one consistent currency and unit."
         ],
+    }
+    if reverse:
+        if price is None:
+            raise ValueError("reverse requires current_price")
+        terms[0].extend(
+            (
+                claims["cash"],
+                nonoperating,
+                -claims["debt"],
+                -claims["minority_interests"],
+                -claims["other_claims"],
+                -price * shares,
+            )
+        )
+        terms[-1].append(value(terminal_wacc, terminal_growth, p["base_revenue"])[3] / discount)
+        # Round cancellation noise against each coefficient's own inputs before root finding.
+        coefficients = []
+        for parts in terms:
+            total = math.fsum(parts)
+            coefficients.append(0.0 if abs(total) <= 8 * math.ulp(max(map(abs, parts))) else total)
+        result["reverse_dcf"] = implied_growth(p, coefficients, price, years)
+    return result
+
+
+def implied_growth(p, coefficients, price, years):
+    from numpy.polynomial import Polynomial
+
+    rates = []
+    for root in Polynomial(coefficients).roots():
+        rate = float(root.real) - 1
+        # A repeated real root can split into a near-real conjugate pair after rounding.
+        if abs(root.imag) > 1e-6 * max(1, abs(root.real)) or not -0.990000001 <= rate <= 10.000000001:
+            continue
+        rate = min(10, max(-0.99, rate))
+        check = dcf(dict(p, reverse=False, revenue_growth=[rate] * years))
+        if not math.isclose(check["valuation"]["value_per_share"], price, rel_tol=1e-8):
+            continue
+        if not rates or abs(rate - rates[-1]) >= 1e-7:
+            rates.append(rate)
+    status = "unique" if len(rates) == 1 else "multiple" if rates else "no_solution"
+    return {
+        "status": status if any(coefficients) else "indeterminate",
+        "growth_rates": rates,
+        "years": years,
+        "current_price": price,
+        "growth_range": [-0.99, 10],
     }
 
 
@@ -980,6 +1037,35 @@ def peers(p):
     }
 
 
+def financial_quality(before, after, changes):
+    def amounts(*items):
+        if any(not item or item["value"] is None for item in items):
+            return None
+        if len({(item["unit"], item["basis"]) for item in items}) != 1:
+            return None
+        return [item["value"] for item in items]
+
+    income = amounts(after.get("net_income"), after.get("operating_cash_flow"))
+    debt = amounts(after.get("unrestricted_cash"), after.get("debt_due_12m"))
+    accruals = gap = None
+    assets = amounts(before.get("total_assets"), after.get("total_assets"), after.get("net_income"))
+    if income and assets and min(assets[:2]) > 0:
+        accruals = (income[0] - income[1]) / (assets[0] / 2 + assets[1] / 2)
+    if amounts(after.get("accounts_receivable"), after.get("revenue")):
+        ar, sales = (changes[key]["growth_pct"] for key in ("accounts_receivable", "revenue"))
+        if ar is not None and sales is not None:
+            gap = ar - sales
+    return {
+        "cash_conversion": income[1] / income[0] if income and income[0] > 0 else None,
+        "accruals_to_avg_assets": accruals,
+        "receivables_growth_minus_revenue_pp": gap,
+        "cash_to_debt_due_12m": debt[0] / debt[1] if debt and debt[0] >= 0 and debt[1] > 0 else None,
+        "limitations": [
+            "Null means missing, incompatible or undefined. Verify consecutive periods. Cash coverage excludes other payments and inflows. These indicators cannot establish fraud or solvency."
+        ],
+    }
+
+
 def disclosure(p):
     current, previous = p["current"], p["previous"]
     for document in (current, previous):
@@ -1022,7 +1108,13 @@ def disclosure(p):
             "delta": y["value"] - x["value"] if comparable else None,
             "growth_pct": (y["value"] / x["value"] - 1) * 100 if comparable and x["value"] > 0 else None,
         }
+    quality = p.get("financial_quality", False)
+    if not isinstance(quality, bool):
+        raise ValueError("financial_quality must be boolean")
+    if quality and text(previous["period"], "period") == text(current["period"], "period"):
+        raise ValueError("financial quality requires distinct periods")
     return {
+        **({"financial_quality": financial_quality(before, after, metric_changes)} if quality else {}),
         "text_changes": changes[:limit],
         "total_changes": len(changes),
         "truncated": len(changes) > limit,
@@ -1336,7 +1428,406 @@ def robustness(p):
     }
 
 
+def research_symbol(value):
+    return _canonical_symbol(text(value, "symbol"))
+
+
+def keyed(items, key):
+    result = {}
+    for item in rows(items, key, maximum=20000):
+        name = research_symbol(item[key]) if key == "symbol" else text(item[key], key)
+        if name in result:
+            raise ValueError("duplicate key")
+        result[name] = item
+    return result
+
+
+def weights(items, key, *, partial=False):
+    values = {k: number(v[key], key, 0, 1) for k, v in items.items()}
+    total = math.fsum(values.values())
+    if total > 1 + 1e-9 or (not partial and abs(total - 1) > 1e-9):
+        raise ValueError("invalid weight sum")
+    return values
+
+
+def attribution(p):
+    sectors = keyed(p["sectors"], "sector")
+    portfolio_weights = weights(sectors, "weight")
+    benchmark_weights = weights(sectors, "benchmark_weight")
+    benchmark = {k: number(v["benchmark_return"], "benchmark_return", -1) for k, v in sectors.items()}
+    market = math.fsum(benchmark_weights[k] * benchmark[k] for k in sectors)
+    parts = []
+    for k, v in sectors.items():
+        w = portfolio_weights[k]
+        local = number(v["return_local"], "return_local", -1)
+        fx = number(v.get("fx_return", 0), "fx_return", -1)
+        parts.append(
+            {
+                "sector": k,
+                "allocation": (w - benchmark_weights[k]) * (benchmark[k] - market),
+                "selection": w * (local - benchmark[k]),
+                "fx": w * (1 + local) * fx,
+            }
+        )
+    totals = {key: math.fsum(row[key] for row in parts) for key in ("allocation", "selection", "fx")}
+    cost = number(p.get("cost_return", 0), "cost_return", 0)
+    modeled = market + sum(totals.values()) - cost
+    residual = number(p["actual_return"], "actual_return") - modeled if "actual_return" in p else None
+    return {
+        "market": market,
+        **totals,
+        "costs": -cost,
+        "modeled_return": modeled,
+        "residual": residual,
+        "sectors": parts,
+        "method": "Single period, beginning weights. Selection includes interaction. FX on portfolio only.",
+    }
+
+
+def iso_day(value):
+    if date.fromisoformat(value).isoformat() != value:
+        raise ValueError("expected YYYY-MM-DD")
+    return value
+
+
+def lookthrough(p):
+    positions = keyed(p["positions"], "symbol")
+    sources = {}
+    funds = []
+    for symbol, w in weights(positions, "weight").items():
+        position = positions[symbol]
+        if "holdings" in position:
+            held = position["holdings"]
+            children = weights(keyed(held, "symbol"), "weight", partial=True) if held != [] else {}
+            if symbol in children:
+                raise ValueError("self holding")
+            funds.append(
+                {
+                    "symbol": symbol,
+                    "as_of": iso_day(position["as_of"]),
+                    "undisclosed_weight": w * max(0, 1 - math.fsum(children.values())),
+                }
+            )
+        else:
+            if "as_of" in position:
+                raise ValueError("missing fund holdings")
+            children = {symbol: 1}
+        for child, share in children.items():
+            if w * share:
+                sources.setdefault(child, {})[symbol] = w * share
+    exposures = [
+        {"symbol": s, "weight": math.fsum(parts.values()), "sources": parts, "overlap": len(parts) > 1}
+        for s, parts in sources.items()
+    ]
+    return {
+        "exposures": sorted(exposures, key=lambda r: -r["weight"]),
+        "funds": funds,
+        "undisclosed_weight": math.fsum(f["undisclosed_weight"] for f in funds),
+        "limitations": ["One level only. Disclosed holdings may be partial or from different reporting dates."],
+    }
+
+
+def earnings_surprise(a, b, symbol):
+    if a["kind"] != "consensus" or b["kind"] != "actual":
+        raise ValueError("expected consensus then actual")
+    keys = ["period", "currency", "basis"]
+    if "revenue" in a or "revenue" in b:
+        keys.append("revenue_unit")
+    if any(text(a[k], k) != text(b[k], k) for k in keys):
+        raise ValueError("incompatible snapshots")
+    result = {
+        **{k: a[k] for k in keys},
+        "symbol": symbol,
+        "consensus_date": a["date"],
+        "release_date": b["date"],
+        "consensus_source": text(a["source"], "source"),
+        "actual_source": text(b["source"], "source"),
+    }
+    for key in ("eps", "revenue"):
+        if key not in a and key not in b:
+            continue
+        estimate, actual = number(a[key], key), number(b[key], key)
+        delta = actual - estimate
+        result[key] = {
+            "estimate": estimate,
+            "actual": actual,
+            "delta": delta,
+            "surprise_pct": delta / abs(estimate) * 100 if estimate else None,
+            "direction": "above" if delta > 0 else "below" if delta < 0 else "inline",
+        }
+    if "eps" not in result and "revenue" not in result:
+        raise ValueError("supply EPS or revenue")
+    return result
+
+
+def revisions(p):
+    period = text(p["period"], "period")
+    currency = text(p["currency"], "currency")
+    a, b = p["previous"], p["current"]
+    for item in (a, b):
+        if item.get("period", period) != period or item.get("currency", currency) != currency:
+            raise ValueError("inconsistent estimates")
+    if iso_day(a["date"]) >= iso_day(b["date"]):
+        raise ValueError("estimates out of order")
+    symbols = [research_symbol(item["symbol"]) for item in (a, b) if "symbol" in item]
+    if len(set(symbols)) > 1:
+        raise ValueError("different issuers")
+    if p.get("mode") == "surprise":
+        if len(symbols) != 2:
+            raise ValueError("both snapshots require a symbol")
+        return earnings_surprise(a, b, symbols[0])
+    if p.get("mode", "revision") != "revision":
+        raise ValueError("unknown mode")
+    old, new = number(a["eps"], "eps"), number(b["eps"], "eps")
+    ratio = positive(b["price"], "price") / positive(a["price"], "price")
+    comparable = min(old, new) > 0
+    return {
+        "period": period,
+        "currency": currency,
+        "previous_date": a["date"],
+        "current_date": b["date"],
+        "eps_delta": new - old,
+        "eps_change": new / old - 1 if old > 0 else None,
+        "price_return": ratio - 1,
+        "multiple_change": ratio * old / new - 1 if comparable else None,
+        "eps_contribution": new / old - 1 if comparable else None,
+        "multiple_contribution": ratio - new / old if comparable else None,
+        "limitations": [
+            "Reprice EPS first, then P/E. Nonpositive EPS prevents decomposition. Check analyst universe and split basis."
+        ],
+    }
+
+
+def capacity(p):
+    capital = fraction_value(positive(p["capital"], "capital"))
+    participation = fraction_value(positive(p["participation"], "participation"))
+    days = integer(p.get("days", 1), "days", 1)
+    if participation > 1:
+        raise ValueError("invalid participation")
+    trades = []
+    for symbol, t in keyed(p["trades"], "symbol").items():
+        delta = abs(fraction_value(number(t["delta_weight"], "delta_weight", -1, 1)))
+        values = t["turnover"]
+        if not delta or not isinstance(values, list) or not values:
+            raise ValueError("missing trade or turnover")
+        adv = sum(fraction_value(number(v, "turnover", 0)) for v in values) / len(values)
+        daily = adv * participation
+        amount = delta * capital
+        trades.append(
+            {
+                "symbol": symbol,
+                "average_turnover": float(adv),
+                "observations": len(values),
+                "amount": float(amount),
+                "days_required": math.ceil(amount / daily) if daily else None,
+                "max_capital": float(daily * days / delta),
+                "feasible": amount <= daily * days,
+            }
+        )
+    limit = min(t["max_capital"] for t in trades)
+    return {
+        "max_capital": limit,
+        "bottlenecks": [t["symbol"] for t in trades if t["max_capital"] == limit],
+        "feasible": all(t["feasible"] for t in trades),
+        "trades": trades,
+        "limitations": [
+            "Assumes constant average daily traded value. No price impact, trading restrictions or execution guarantee."
+        ],
+    }
+
+
+def research_prices(bars, basis):
+    history = prices(bars)
+    if any("adjusted" in bar and bar["adjusted"] != basis for bar in bars):
+        raise ValueError("inconsistent adjustment")
+    return history
+
+
+def research_market(symbol):
+    if symbol.startswith("^"):
+        from stock_data import _REGION_INDEX_SYMBOLS
+
+        for region, indices in _REGION_INDEX_SYMBOLS.items():
+            if symbol in indices:
+                return region.upper()
+        raise ValueError("unknown index market")
+    return detect_market(symbol)
+
+
+def similarity(p):
+    if "symbol" in p:
+        if "prices" in p:
+            raise ValueError("conflicting price sources")
+        data = fetch_dataset(p["symbol"], p)
+        basis = data["price_basis"]
+        history = research_prices(data["bars"], basis)
+    else:
+        if "start_date" in p or "end_date" in p:
+            raise ValueError("offline prices define the date range")
+        basis = text(p["price_basis"], "price_basis")
+        history = research_prices(p["prices"], basis)
+    dates = list(history)
+    closes = list(history.values())
+    window = integer(p["window"], "window", 1)
+    horizon = integer(p["horizon"], "horizon", 1)
+    top = integer(p.get("top", 5), "top", 1)
+    query = len(dates) - 1 - window
+    if query <= window + horizon:
+        raise ValueError("no complete historical windows")
+    returns = [price_return(a, b) for a, b in zip(closes, closes[1:])]
+    target = returns[query:]
+    candidates = []
+    for i in range(window, query - horizon):
+        distance = math.dist(returns[i - window : i], target) / math.sqrt(window)
+        candidates.append((distance, i))
+    matches = []
+    occupied = set()
+    for distance, i in sorted(candidates):
+        span = range(i - window, i + horizon + 1)
+        if occupied.isdisjoint(span):
+            occupied.update(span)
+            matches.append(
+                {
+                    "start": dates[i - window],
+                    "end": dates[i],
+                    "distance": distance,
+                    "outcome_date": dates[i + horizon],
+                    "forward_return": price_return(closes[i], closes[i + horizon]),
+                }
+            )
+            if len(matches) == top:
+                break
+    return {
+        "query_start": dates[query],
+        "query_end": dates[-1],
+        "price_basis": basis,
+        "matches": matches,
+        "mean_forward_return": math.fsum(m["forward_return"] for m in matches) / len(matches),
+        "limitations": [
+            "RMS daily return distance on supplied bars only. Historical matches are not independent forecasts."
+        ],
+    }
+
+
+def ranks(values):
+    from collections import Counter
+
+    scores = {}
+    offset = 0
+    for value, n in sorted(Counter(values).items()):
+        scores[value] = offset + (n - 1) / 2
+        offset += n
+    return [scores[x] for x in values]
+
+
+def price_return(start, end):
+    return float(fraction_value(end) / fraction_value(start) - 1)
+
+
+def factor(p):
+    from statistics import correlation, fmean, pstdev
+
+    kind = p["factor"]
+    if kind not in ("momentum", "reversal", "volatility"):
+        raise ValueError("unsupported factor")
+    lookback = integer(p["lookback"], "lookback", 2 if kind == "volatility" else 1)
+    horizon = integer(p["horizon"], "horizon", 1)
+    groups = integer(p["groups"], "groups", 2)
+    if "symbols" in p:
+        if "datasets" in p or not isinstance(p["symbols"], list):
+            raise ValueError("conflicting sources")
+        datasets = [{"symbol": s} for s in p["symbols"]]
+    else:
+        if "start_date" in p or "end_date" in p:
+            raise ValueError("offline bars define the date range")
+        datasets = p["datasets"]
+    universe = keyed(datasets, "symbol")
+    if len(universe) < groups or len({research_market(s) for s in universe}) != 1:
+        raise ValueError("invalid universe")
+    if "symbols" in p:
+        universe = {s: fetch_dataset(s, p) for s in universe}
+    bases = {text(d["price_basis"], "price_basis") for d in universe.values()}
+    if len(bases) != 1:
+        raise ValueError("incompatible universe")
+    basis = bases.pop()
+    histories = {s: research_prices(d["bars"], basis) for s, d in universe.items()}
+    dates = sorted(set().union(*histories.values()))
+    periods = []
+    for i in range(lookback, len(dates) - horizon, horizon):
+        day, end = dates[i], dates[i + horizon]
+        scores, forward = [], []
+        for history in histories.values():
+            try:
+                past = [history[d] for d in dates[i - lookback : i + 1]]
+            except KeyError:
+                continue
+            if kind == "volatility":
+                score = pstdev(price_return(a, b) for a, b in zip(past, past[1:]))
+            else:
+                score = price_return(past[0], past[-1]) * (1 if kind == "momentum" else -1)
+            scores.append(score)
+            forward.append(price_return(past[-1], history[end]) if end in history else None)
+        n = len(scores)
+        row = {
+            "date": day,
+            "end": end,
+            "n": n,
+            "missing_forward": forward.count(None),
+            "ic": None,
+            "rank_ic": None,
+            "spread": None,
+        }
+        periods.append(row)
+        if n < groups:
+            continue
+        rank = ranks(scores)
+        if None not in forward and len(set(scores)) > 1 and len(set(forward)) > 1:
+            row["ic"] = correlation(scores, forward)
+            row["rank_ic"] = correlation(rank, ranks(forward))
+        buckets = [[] for _ in range(groups)]
+        for r, value in zip(rank, forward):
+            buckets[int(r * groups / n)].append(value)
+        means = [fmean(b) if b and None not in b else None for b in buckets]
+        row["group_returns"] = means
+        if means[0] is not None and means[-1] is not None:
+            row["spread"] = means[-1] - means[0]
+    if not any(row["n"] >= groups for row in periods):
+        raise ValueError("insufficient coverage")
+    group_returns = zip(*(row["group_returns"] for row in periods if "group_returns" in row))
+    summary = {"mean_group_returns": [], "group_samples": []}
+    for group in group_returns:
+        samples = [value for value in group if value is not None]
+        summary["mean_group_returns"].append(fmean(samples) if samples else None)
+        summary["group_samples"].append(len(samples))
+    for key in ("ic", "rank_ic", "spread"):
+        valid = [row[key] for row in periods if row[key] is not None]
+        summary["mean_" + key] = fmean(valid) if valid else None
+        summary[key + "_samples"] = len(valid)
+    return {
+        "factor": kind,
+        "price_basis": basis,
+        "periods": periods,
+        **summary,
+        "coverage": {
+            s: {"start": next(iter(h)), "end": next(reversed(h)), "bars": len(h)} for s, h in histories.items()
+        },
+        "limitations": [
+            "Non-overlapping forward windows on union of dates. Missing future returns suppress affected groups and period correlations. Check price basis, survivorship and missing returns. Spreads exclude costs."
+        ],
+    }
+
+
+RESEARCH_COMMANDS = {
+    "factor": factor,
+    "similarity": similarity,
+    "capacity": capacity,
+    "revisions": revisions,
+    "lookthrough": lookthrough,
+    "attribution": attribution,
+}
+
 COMMANDS = {
+    **RESEARCH_COMMANDS,
     "position_size": position_size,
     "dcf": dcf,
     "portfolio": portfolio,
@@ -1372,6 +1863,8 @@ def main():
         if not isinstance(payload, dict):
             raise ValueError("input must be a JSON object")
         result = COMMANDS[args.command](payload)
+        if args.command in RESEARCH_COMMANDS:
+            result = json_safe(result)
         output = (
             json_dumps_exact(result)
             if args.command in {"rebalance", "portfolio"}

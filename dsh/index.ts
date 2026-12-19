@@ -549,12 +549,14 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
   register(
     pyTool({
       name: "get_financials",
-      description: "获取股票财务摘要及历史趋势，按天缓存。A股annual=true与periods=10取十年年报；港股可配置LIXINGER_TOKEN取非金融公司财务序列，保留币种/披露日/实际财年，历史比率单位percent。有效Yahoo顶层快照按整组保留，currency为财报币种、market_cap_currency为市值币种、snapshot_source标明来源；缺失值及report_date不混入历史数值/日期。缺token或无权限降级原有来源并标注不足，不补造缺失。估值历史用get_valuation_history，披露排期用get_earnings_calendar。include_dcf_inputs=true时A/港/美股追加年度DCF输入：美股优先SEC companyfacts，A股/港股配置LIXINGER_TOKEN时优先理杏仁，主源缺失字段按同财年同币种用Yahoo补齐并在field_sources标注，仍缺列入missing_fields；total_debt不含租赁，lease_liabilities单列；不估算。",
+      description: "获取股票财务摘要及历史趋势，按天缓存。include_consensus=true 可查分析师一致预期、覆盖数量和 EPS 变化。A股annual=true与periods=10取十年年报；港股可配置LIXINGER_TOKEN取非金融公司财务序列，保留币种/披露日/实际财年，历史比率单位percent。有效Yahoo顶层快照按整组保留，currency为财报币种、market_cap_currency为市值币种、snapshot_source标明来源；缺失值及report_date不混入历史数值/日期。缺token或无权限降级原有来源并标注不足，不补造缺失。估值历史用get_valuation_history，披露排期用get_earnings_calendar。include_dcf_inputs=true时A/港/美股追加年度DCF输入：美股优先SEC companyfacts，A股/港股配置LIXINGER_TOKEN时优先理杏仁，主源缺失字段按同财年同币种用Yahoo补齐并在field_sources标注，仍缺列入missing_fields；total_debt不含租赁，lease_liabilities单列；不估算。",
       keywords: ["财务", "财报", "营收", "净利润", "现金流", "ROE", "毛利率", "financials", "income statement", "balance sheet", "利润表", "资产负债表", "业绩", "增速", "净利率", "财报解读", "DCF输入", "DCF", "自由现金流"],
       parameters: {
         symbol: { type: "string", required: true, description: "股票代码（A股如600519，美股如AAPL，港股如00700.HK）" },
         annual: { type: "boolean", description: "只取年度报告，默认false" },
         periods: { type: "number", description: "返回最近N个报告期1..40，默认1；annual=true时periods=10请求10年年报" },
+        consensus_as_of: { type: "string", description: "A 股及美股预期截止日 YYYY-MM-DD（含）。A 股用 RQDATAC_CONF 或 TUSHARE_TOKEN（研报重建），美国用 FISCAL_API_KEY。自动开启预期查询，仅限制 consensus，不回填当前预期。财报超预期须用公告日前一天或更早。" },
+        include_consensus: { type: "boolean", description: "附加一致预期，按来源和期间列出 EPS、营收或净利润及覆盖数。默认 false，annual 和 periods 仅控制财报。" },
         include_dcf_inputs: { type: "boolean", description: "追加A/港/美股年度DCF输入（收入/EBIT/税/现金流/资本开支/现金/债务/租赁负债/少数股东/股本），默认false" },
       },
       script: "stock_data.py",
@@ -562,6 +564,8 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
         const args = ["financials", p.symbol];
         if (p.periods !== undefined && p.periods !== 1) args.push("--periods", String(p.periods));
         if (p.annual) args.push("--annual");
+        if (p.include_consensus) args.push("--include-consensus");
+        if (p.consensus_as_of) args.push("--consensus-as-of", String(p.consensus_as_of));
         if (p.include_dcf_inputs) args.push("--include-dcf-inputs");
         return args;
       },
@@ -2051,9 +2055,13 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
 
   register(closedTool({
     name: "analyze_disclosure_changes",
-    description: "无状态公告财报比较：传新旧正文及指标，返回变更行号、来源与财务变化；负/零基数增长率为null。不下载PDF、不代替经济解读。",
+    description: "无状态公告财报比较：传新旧正文及指标，返回变更行号、来源与财务变化；负/零基数增长率为null。不下载PDF、不代替经济解读。可检查现金转化、应计利润、应收增速与短债覆盖。",
     keywords: ["公告对比", "财报对比", "公告变更", "财报差异", "文本对比", "披露变化", "disclosure diff", "filing comparison", "10-K变化", "同比变化", "环比变化", "公告前后", "财报变脸", "会计变更"],
     parameters: {
+      "financial_quality": {
+        "type": "boolean",
+        "description": "默认 false。相邻两期同口径 metrics 使用 net_income、operating_cash_flow、total_assets、revenue、accounts_receivable、unrestricted_cash、debt_due_12m。unit 含币种和数量级，缺失不填零。"
+      },
       "previous": {
         "type": "object",
         "properties": {
@@ -2595,7 +2603,7 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
 
   register(closedTool({
     name: "calculate_dcf_valuation",
-    description: "无状态达摩达兰式FCFF DCF：输入收入、增长、营业利润率、税率、销售资本比、逐年WACC、永续增长与ROIC及股权桥，输出企业价值、股权价值、每股价值、终值占比和3x3敏感性；不取数、不估WACC、不生成买卖信号。",
+    description: "无状态达摩达兰式FCFF DCF：输入收入、增长、营业利润率、税率、销售资本比、逐年WACC、永续增长与ROIC及股权桥，输出企业价值、股权价值、每股价值、终值占比和3x3敏感性；不取数、不估WACC、不生成买卖信号。可反推市价隐含的恒定营收增速。",
     keywords: ["DCF", "现金流折现", "内在价值", "FCFF", "WACC", "永续增长", "企业价值", "股权价值", "discounted cash flow", "intrinsic value"],
     parameters:     {
             "currency": {
@@ -2693,6 +2701,10 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
             "current_price": {
                   "type": "number",
                   "description": "可选当前股价，用于计算upside_pct"
+            },
+            "reverse": {
+                  "type": "boolean",
+                  "description": "默认 false。true 需 current_price，按预测年数求恒定增长率，保留正向估值。"
             }
       },
     async execute(params) {
@@ -2936,6 +2948,243 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
     async execute(params) {
       return withJsonInput(params, (path: string) =>
         runPy("stateless_analysis.py", ["snapshot", "--input", path]));
+    },
+  }));
+
+  register(closedTool({
+    name: "attribute_portfolio_return",
+    description: "单期组合收益归因，分解基准、行业配置、选择、汇率、费用及残差。权重和收益用小数。",
+    keywords: ["组合归因", "收益归因", "行业配置", "选股收益", "汇率", "费用", "portfolio attribution", "return attribution", "Brinson", "配置效应", "选择效应"],
+    parameters: {
+  "sectors": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "description": "每行 sector、weight、benchmark_weight、return_local、benchmark_return，可选 fx_return。两套期初权重各合计1。",
+    "required": true
+  },
+  "cost_return": {
+    "type": "number",
+    "description": "非负费用占期初资产比例，默认0"
+  },
+  "actual_return": {
+    "type": "number",
+    "description": "实测净收益率，用于计算残差"
+  }
+},
+    async execute(params) {
+      return withJsonInput(params, (path: string) =>
+        runPy("stateless_analysis.py", ["attribution", "--input", path]));
+    },
+  }));
+
+  register(closedTool({
+    name: "analyze_portfolio_lookthrough",
+    description: "ETF 与基金单层持仓穿透，汇总直接和间接持股、重叠来源与未披露权重。",
+    keywords: ["持仓穿透", "ETF穿透", "基金持仓", "底层持仓", "重叠持仓", "lookthrough", "look-through", "portfolio overlap", "穿透分析", "基金穿透"],
+    parameters: {
+  "positions": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "description": "每行 symbol、weight（小数，合计1）。基金另传 as_of 日期与 holdings 数组，每项 symbol、weight 占基金净值比，空数组表示未知。",
+    "required": true
+  }
+},
+    async execute(params) {
+      return withJsonInput(params, (path: string) =>
+        runPy("stateless_analysis.py", ["lookthrough", "--input", path]));
+    },
+  }));
+
+  register(closedTool({
+    name: "analyze_earnings_revisions",
+    description: "同财年盈利预期变化，按先 EPS 后市盈率拆分股价收益。可比较公告前一致预期与实际 EPS 或营收。",
+    keywords: ["盈利预期", "盈利修正", "EPS修正", "一致预期", "财报超预期", "earnings revisions", "EPS revision", "earnings surprise", "盈利预测变化", "预期差"],
+    parameters: {
+  "period": {
+    "type": "string",
+    "description": "同一财年或财季，须匹配两份快照",
+    "required": true
+  },
+  "currency": {
+    "type": "string",
+    "description": "同一币种",
+    "required": true
+  },
+  "previous": {
+    "type": "object",
+    "additionalProperties": true,
+    "description": "早期快照 {date,eps,price}，日期 YYYY-MM-DD；surprise 用公告前预期，kind=consensus，无需 price",
+    "required": true
+  },
+  "current": {
+    "type": "object",
+    "additionalProperties": true,
+    "description": "更晚快照 {date,eps,price}，同股本口径；surprise 用首次披露实绩，kind=actual，无需 price",
+    "required": true
+  },
+  "mode": {
+    "type": "string",
+    "enum": [
+      "revision",
+      "surprise"
+    ],
+    "description": "默认 revision。surprise 要求两份快照均含 symbol,period,currency,basis,source,date,kind 和同一组 eps 或 revenue（后者需 revenue_unit）。日期 YYYY-MM-DD，预期严格早于公告。"
+  }
+},
+    async execute(params) {
+      return withJsonInput(params, (path: string) =>
+        runPy("stateless_analysis.py", ["revisions", "--input", path]));
+    },
+  }));
+
+  register(closedTool({
+    name: "estimate_strategy_capacity",
+    description: "按日均成交金额和参与率测算策略资金容量及流动性瓶颈。",
+    keywords: ["策略容量", "资金容量", "流动性瓶颈", "冲击成本", "参与率", "capacity", "market impact", "strategy capacity", "成交额容量"],
+    parameters: {
+  "capital": {
+    "type": "number",
+    "description": "正数，本金",
+    "required": true
+  },
+  "participation": {
+    "type": "number",
+    "description": "成交额参与率 (0,1]",
+    "required": true
+  },
+  "trades": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "description": "每行 symbol、非零 delta_weight（有符号权重变化）、turnover（同币种逐日成交金额数组，含零）",
+    "required": true
+  },
+  "days": {
+    "type": "integer",
+    "description": "正整数，执行天数，默认1"
+  }
+},
+    async execute(params) {
+      return withJsonInput(params, (path: string) =>
+        runPy("stateless_analysis.py", ["capacity", "--input", path]));
+    },
+  }));
+
+  register(closedTool({
+    name: "find_similar_periods",
+    description: "按日收益路径检索历史相似行情，匹配和后续收益均早于查询窗口。传 prices + price_basis 或 symbol + start_date + end_date。",
+    keywords: ["历史相似行情", "相似区间", "相似走势", "历史形态匹配", "相似周期", "similar periods", "similar market periods", "历史类比", "路径相似"],
+    parameters: {
+  "window": {
+    "type": "integer",
+    "description": "匹配收益率天数",
+    "required": true
+  },
+  "horizon": {
+    "type": "integer",
+    "description": "后续收益天数",
+    "required": true
+  },
+  "prices": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "description": "日线数组，每项 date、close"
+  },
+  "price_basis": {
+    "type": "string",
+    "description": "复权口径"
+  },
+  "symbol": {
+    "type": "string",
+    "description": "单一标的代码"
+  },
+  "start_date": {
+    "type": "string",
+    "description": "YYYY-MM-DD"
+  },
+  "end_date": {
+    "type": "string",
+    "description": "YYYY-MM-DD"
+  },
+  "top": {
+    "type": "integer",
+    "description": "最多返回几段，默认5"
+  }
+},
+    async execute(params) {
+      return withJsonInput(params, (path: string) =>
+        runPy("stateless_analysis.py", ["similarity", "--input", path]));
+    },
+  }));
+
+  register(closedTool({
+    name: "evaluate_factor",
+    description: "横截面因子评估，输出非重叠窗口 IC、RankIC、分层收益和覆盖。传 datasets 或 symbols + start_date + end_date。",
+    keywords: ["因子评估", "因子有效性", "IC", "RankIC", "分层收益", "横截面因子", "factor evaluation", "factor IC", "quantile returns", "因子测试"],
+    parameters: {
+  "factor": {
+    "type": "string",
+    "enum": [
+      "momentum",
+      "reversal",
+      "volatility"
+    ],
+    "description": "动量、反转或波动率",
+    "required": true
+  },
+  "lookback": {
+    "type": "integer",
+    "description": "回看收益天数，波动率至少2",
+    "required": true
+  },
+  "horizon": {
+    "type": "integer",
+    "description": "远期收益天数，也是观察步长",
+    "required": true
+  },
+  "groups": {
+    "type": "integer",
+    "description": "分组数，至少2",
+    "required": true
+  },
+  "datasets": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "description": "每项 symbol、price_basis 和 bars（日线数组，每项 date、close）"
+  },
+  "symbols": {
+    "type": "array",
+    "items": {
+      "type": "string"
+    },
+    "description": "同市场唯一代码列表"
+  },
+  "start_date": {
+    "type": "string",
+    "description": "YYYY-MM-DD"
+  },
+  "end_date": {
+    "type": "string",
+    "description": "YYYY-MM-DD"
+  }
+},
+    async execute(params) {
+      return withJsonInput(params, (path: string) =>
+        runPy("stateless_analysis.py", ["factor", "--input", path]));
     },
   }));
 

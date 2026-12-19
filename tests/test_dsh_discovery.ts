@@ -98,6 +98,12 @@ try {
     ["PE 估值", "get_valuation_history"],
     ["MACD 金叉", "get_technical_analysis"],
     ["Form 4 内部人", "get_insider_trades"],
+    ["组合归因", "attribute_portfolio_return"],
+    ["持仓穿透", "analyze_portfolio_lookthrough"],
+    ["盈利修正", "analyze_earnings_revisions"],
+    ["策略容量", "estimate_strategy_capacity"],
+    ["相似走势", "find_similar_periods"],
+    ["因子评估", "evaluate_factor"],
   ] as const;
   for (const [query, tool] of keywordHits) {
     const hit = await search(second, query, 5);
@@ -141,8 +147,8 @@ await eager.plugin(SkillRegistry);
 await eager.plugin(stockPlugin, {toolDiscovery: false});
 const eagerTools = eager.get("tools") as typeof eager.tools;
 try {
-  assert.equal(eagerTools.getAll().length, 77);
+  assert.equal(eagerTools.getAll().length, 83);
   assert.equal(eagerTools.get("stock_tool_search"), undefined);
-  assert.equal((await eager.systemPrompt.assemble({scope: {}})).tools.length, 77);
+  assert.equal((await eager.systemPrompt.assemble({scope: {}})).tools.length, 83);
 } finally { await eager.fiber.dispose(); }
 console.log("dsh discovery: scoped loading, Chinese search, permissions, fallback, and real Python round-trip passed");

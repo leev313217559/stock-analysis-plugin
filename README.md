@@ -16,7 +16,7 @@
 - **持仓与风控**：组合集中度、压力测试、调仓计划和仓位计算。
 - **dsh 仪表盘**：六市场自选股、指数分时、120 日图、成交量和交易时段，后台预热、打开即显示。
 
-共 **77 个工具、22 个 Skills**，11 个数据源自动容灾；大部分功能不需要 API Key。
+共 **83 个工具、26 个 Skills**，11 个数据源自动容灾；大部分功能不需要 API Key。
 
 ## 安装
 
@@ -100,7 +100,7 @@ $DSH_HOME/stock-analysis/
 
 完整清单见 [dsh 插件说明](dsh/README.md) 和 `tools/`。
 
-Skills 在 `skills/*/SKILL.md`，覆盖缠论、波浪、龙头、情绪周期、趋势、放量突破、分时承接与底仓 T0 等 22 套方法论。
+Skills 在 `skills/*/SKILL.md`，覆盖缠论、波浪、龙头、情绪周期、趋势、放量突破、分时承接与底仓 T0 等 26 套方法论。
 
 ## 开发
 
@@ -130,7 +130,7 @@ node scripts/setup-python.mjs
 ```text
 dsh/                 dsh 插件、仪表盘和页面
 tools/               Python CLI 工具（共享核心）
-skills/              22 套工作流/方法论 Skill
+skills/              26 套工作流/方法论 Skill
 schemas/             报告 JSON Schema
 templates/           报告模板
 strategies/          回测策略示例

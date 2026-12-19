@@ -5,10 +5,10 @@ A dsh-only stock analysis plugin: one Python CLI core, one dsh adapter, and a lo
 ## Architecture
 
 - `tools/*.py` — the single source of truth for stock data and calculations. Every tool prints JSON on stdout.
-- `dsh/index.ts` — dsh Cordis plugin. Registers 77 tools via `defineTool`; each tool carries inline `keywords` for discovery and dispatches to a `tools/*.py` CLI with argv, never a shell.
+- `dsh/index.ts` — dsh Cordis plugin. Registers 83 tools via `defineTool`; each tool carries inline `keywords` for discovery and dispatches to a `tools/*.py` CLI with argv, never a shell.
 - `dsh/discovery.ts` — on-demand `stock_tool_search`; core tools stay eager, aliases are derived from inline keywords.
 - `dsh/dashboard.ts` + `dsh/web/` — local-only dashboard server and browser UI.
-- `skills/*/SKILL.md` — 22 methodology/workflow skills registered by the dsh adapter.
+- `skills/*/SKILL.md` — 26 methodology/workflow skills registered by the dsh adapter.
 - `mcp_host/`, `pi/`, `openclaw/`, `hermes/` are intentionally absent in this fork; do not reintroduce them.
 
 ## Commands
@@ -68,7 +68,7 @@ Hard rules:
 - Keep the host surface dsh-only. Never reintroduce `pi/`, `openclaw/`,
   `hermes/`, `mcp_host/`, `typings/openclaw/`, `scripts/tool-calls.mjs`,
   `tools/tool_schemas.json`, or their tests/docs/workflows.
-- Keep tool definitions **inline** in `dsh/index.ts` (currently 77 tools) with
+- Keep tool definitions **inline** in `dsh/index.ts` (currently 83 tools) with
   inline `keywords`. Do not adopt upstream's shared schema indirection.
 - Keep `dsh/discovery.ts` compatible with DSH 0.3 `AgentToolRegistry` and the
   upstream 0.2.2 `when` fallback; do not restore removed `resolve()`/`schemas()`

@@ -32,6 +32,14 @@ if _akshare is not None:
 
 
 @pytest.fixture
+def stateless_fixtures():
+    import json
+    from pathlib import Path
+
+    return json.loads((Path(__file__).parent / "fixtures/stateless_analysis.json").read_text(encoding="utf-8"))
+
+
+@pytest.fixture
 def make_kline_data():
     """Generate synthetic kline data for testing."""
 

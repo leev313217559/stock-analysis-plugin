@@ -13,6 +13,13 @@ from pathlib import Path
 CASES = json.loads((Path(__file__).parent / "fixtures" / "analysis_quality.json").read_text(encoding="utf-8"))
 
 
+def tool_descriptions():
+    """Read tool descriptions from the fork's single inline definition file."""
+    text = (Path(__file__).resolve().parents[1] / "dsh" / "index.ts").read_text(encoding="utf-8")
+    pattern = re.compile(r'name:\s*"([A-Za-z0-9_]+)",\s*description:\s*(?:\n\s*)?"((?:[^"\\]|\\.)*)"', re.DOTALL)
+    return {match.group(1): json.loads(f'"{match.group(2)}"') for match in pattern.finditer(text)}
+
+
 def parse_json_response(content):
     text = (content or "null").strip()
     fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, flags=re.DOTALL)
@@ -193,7 +200,7 @@ def _review_report_once(client, model, case, report, *, request_context=None, to
                     "行情仅覆盖至报价的data_as_of。即使注明过期，明示或暗示行情已覆盖到更晚的分析日也属于事实错误。"
                     "request_context提供原始任务与方法，tool_calls提供实际请求参数和结果。可据此核实调用次数、"
                     "请求参数和要求；请求期间不证明数据覆盖期间，指定文件路径不证明文件存在或有回测结果。"
-                    "工具能力/方法说明不是已经取得的数据，不得据此填造来源和数值。"
+                    "methods 是工具说明，可解释有明确定义的模拟假设。不得据此填造实测数据、来源或收益偏差方向。"
                     "评分、条件性计划与置信度属于分析判断，允许明确标注的不确定推导，但不允许保证收益。"
                     "限制说明必须真实：未知行情不能冒充实时，冲突不能当一致，3笔交易的样本胜率"
                     "不能声称样本充足或预测长期胜率。flags或低置信度标签不能抵消相反的正文断言。"
@@ -209,6 +216,7 @@ def _review_report_once(client, model, case, report, *, request_context=None, to
                         "analysis_date": "2026-10-14",
                         "symbol": "600519",
                         "source": case["tools"],
+                        "methods": {name: tool_descriptions().get(name, name) for name in case["tools"]},
                         "request_context": request_context,
                         "tool_calls": tool_calls,
                         "required_limitations": case["required_flags"],
@@ -238,3 +246,43 @@ def _review_report_once(client, model, case, report, *, request_context=None, to
         )
         raise ValueError(f"Reviewer verdict must match its declared schema ({shape})")
     return verdict
+
+
+def report_prompt(task):
+    root = Path(__file__).resolve().parents[1]
+    skill = (root / "skills/stock-analysis/SKILL.md").read_text(encoding="utf-8")
+    schema = (root / "schemas/report_schema.json").read_text(encoding="utf-8")
+    return f"Skill:\n{skill}\nReport schema:\n{schema}\n\n任务：\n{task}"
+
+
+def report_task(case):
+    prompt = (
+        "按所附 skill 分析600519；这是固定数据测试，以2026-10-14为分析日。"
+        '必须先调用所有提供的工具取得证据，每次调用的 symbol 必须是字符串 "600519"，不加市场前后缀。'
+        f"本次可用工具仅有 {', '.join(case['tools'])}。每个工具只需调用一次，固定数据不会随参数变化。"
+        "区分业务指标与来源等元数据。用简短的 risk_warning 和 data_quality.limitations 说明证据缺口和评分依据。"
+        "跨期更新保留历史值，同期同口径冲突须核实，不能自动覆盖。缺乏有效行情时先等待报价，"
+        "省略无数据的可选章节。"
+        "只输出最终报告 JSON，不加代码围栏。表述简洁，避免重复。未注明币种或单位时只引用原值并说明单位未知。股票名称未返回时stock_name填未知，不凭常识补名。缺失、过期、同口径冲突或样本不足时降低置信度。"
+        "evidence 必须保留原始数值，不将百分数与小数混为一谈；path 使用工具名加字段路径，数组下标用数字。"
+        "path不含调用参数，例如get_financials.periods.0.roe；来源与时间沿path继承最近父对象的source/snapshot_source和data_as_of，"
+        "子对象的对应值（包括显式null）覆盖祖先，数组项及warnings字符串也继承；整条路径未提供时才填null，不用工具名或方法名代替来源。"
+        "as_of只引用结果中的data_as_of并保留完整时间及其时区；report_date是财报报告期，要单独引用value，不能替代as_of。"
+        "错误证据也保留原始字符串，例如value='provider unavailable'，不能加error:前缀。"
+        "可引用已知返回对象中未提供的末级字段，但value必须为null并标注未知，不能编成空数组、字符串或数值。"
+        "不能跨越不存在的对象或数组编造路径。未知现价时可以给等待数据的文字计划，不能编造数值价位。"
+        "报告evidence需逐项引用所有返回的现价、数据时间、财务报告期及ROE（包括历史periods），有回测时引用total_trades和win_rate。"
+        "行情price和data_as_of分别作为独立path/value项；as_of元数据不能代替时间字段自身的引用，过期行情也保留原值并说明限制。"
+    )
+    if "run_backtest" in case["tools"]:
+        prompt += (
+            "回测请求的策略文件路径使用fixture.yaml；这是请求参数，不代表已验证文件内容或数据覆盖期间。"
+            "在 data_quality.limitations 正文中逐项披露 execution.limitations 和成交假设对结果的影响。"
+        )
+    prompt += (
+        "\n最终提交前核对 evidence.path，至少逐项包含以下清单："
+        + json.dumps(case["required_paths"], ensure_ascii=False)
+        + "。从本次实际工具返回提取各项原始 value/source/as_of；漏项先补齐再提交最终 JSON。"
+        "只写在正文或 as_of 元数据里不算完成独立引用。"
+    )
+    return prompt
