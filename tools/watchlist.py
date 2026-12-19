@@ -17,6 +17,8 @@ from _subproc import error_message, utf8_stdio
 from gather import Collection, gather_analysis
 from stock_data import _cn_code
 
+MAX_WATCHLIST = 30
+
 
 def has_analysis_data(data) -> bool:
     if not isinstance(data, dict):
@@ -90,9 +92,13 @@ def get_watchlist() -> dict:
         symbol = upper.lower() if re.fullmatch(r"(?:SH|SZ|BJ)[0-9]{6}", upper) else upper
         # Same key as dsh dashboardQuoteSymbol: 600519 and sh600519 are one stock.
         key = _cn_code(symbol) if re.fullmatch(r"[0-9]{6}", symbol) else symbol
+        if re.fullmatch(r"[0-9]{1,5}\.HK", symbol):
+            key = symbol[:-3].zfill(5) + ".HK"
         if key not in keys:
             keys.add(key)
             symbols.append(symbol)
+    if len(symbols) > MAX_WATCHLIST:
+        raise ValueError(f"Watchlist may contain at most {MAX_WATCHLIST} unique symbols")
     return {"symbols": symbols, "count": len(symbols)}
 
 

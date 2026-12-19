@@ -442,7 +442,8 @@ export function readWatchlist(file: string): string[] {
   try {
     const value = JSON.parse(raw) as { symbols?: unknown };
     return normalizeWatchlist(value.symbols);
-  } catch {
+  } catch (error) {
+    if (error instanceof HttpError) throw new Error(error.message);
     throw new Error("自选股文件已损坏，请先修复或移走该文件");
   }
 }
@@ -526,6 +527,7 @@ async function readJson(req: IncomingMessage, max = 16 * 1024): Promise<any> {
 }
 
 export function dashboardQuoteSymbol(symbol: string): string {
+  if (/^\d{1,5}\.HK$/.test(symbol)) return symbol.slice(0, -3).padStart(5, "0") + ".HK";
   if (!/^\d{6}$/.test(symbol)) return symbol;
   if (/^(?:43|81|82|83|87|88|92)/.test(symbol)) return `bj${symbol}`;
   return `${/^[569]/.test(symbol) ? "sh" : "sz"}${symbol}`;
@@ -1153,7 +1155,11 @@ async function npmLatest(name: string, installedVersion: string, knownUpdate: st
   return null;
 }
 
-export function registerDashboard(ctx: Context, runPy: RunPy) {
+export function registerDashboard(
+  ctx: Context,
+  runPy: RunPy,
+  createRunner?: () => { runPy: RunPy; dispose: () => void },
+) {
   // Unit fixtures and headless profiles do not necessarily expose the Web carrier.
   if (typeof ctx.inject !== "function") return;
   const here = dirname(fileURLToPath(import.meta.url));
@@ -1166,10 +1172,14 @@ export function registerDashboard(ctx: Context, runPy: RunPy) {
     const c = nested as WebServerContext;
     c.effect(() => {
       // The warmer lives exactly as long as the route: no Web carrier, no background requests.
-      const handler = createDashboardHandler({ runPy, watchlistFile, envFile, webDir, warm: true, plugin });
+      const runner = createRunner?.();
+      const handler = createDashboardHandler({
+        runPy: runner?.runPy ?? runPy, watchlistFile, envFile, webDir, warm: true, plugin,
+      });
       const disposeRoute = c.webServer.register({ kind: "prefix", path: DASHBOARD_BASE, handler });
       return () => {
         handler.dispose();
+        runner?.dispose();
         disposeRoute();
       };
     });

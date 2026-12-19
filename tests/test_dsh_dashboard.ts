@@ -14,6 +14,7 @@ import {
   isNewerVersion,
   normalizeWatchlist,
   readWatchlist,
+  updateWatchlist,
   symbolRegion,
   writeWatchlist,
   type RunPy,
@@ -153,12 +154,19 @@ try {
   assert.deepEqual(readWatchlist(watchlistFile), ["AAPL", "00700.HK"]);
   const parityFile = join(temp, "parity", "watchlist.json");
   mkdirSync(dirname(parityFile), { recursive: true });
-  writeFileSync(parityFile, JSON.stringify({ symbols: ["600519", "sh600519", "00700.hk"] }), "utf8");
+  writeFileSync(parityFile, JSON.stringify({ symbols: ["600519", "sh600519", "700.hk", "00700.HK", "0700.HK", "10700.HK"] }), "utf8");
   const pythonWatchlist = JSON.parse(execFileSync(resolvePython(repoRoot), [join(repoRoot, "tools", "watchlist.py"), "list"], {
     encoding: "utf8",
     env: { ...process.env, STOCK_WATCHLIST_FILE: parityFile },
   }));
   assert.deepEqual(pythonWatchlist.symbols, readWatchlist(parityFile), "Python and dashboard preserve the same first spelling");
+  assert.deepEqual(pythonWatchlist.symbols, ["600519", "700.HK", "10700.HK"]);
+  assert.deepEqual(await updateWatchlist(parityFile, "remove", ["00700.HK"]), ["600519", "10700.HK"]);
+  const oversized = JSON.stringify({ symbols: Array.from({ length: 31 }, (_, i) => `S${i}`) });
+  writeFileSync(parityFile, oversized);
+  assert.throws(() => readWatchlist(parityFile), /最多保存 30/);
+  assert.throws(() => writeWatchlist(parityFile, ["AAPL"]), /最多保存 30/);
+  assert.equal(readFileSync(parityFile, "utf8"), oversized);
   writeFileSync(watchlistFile, "{broken", "utf8");
   assert.throws(() => readWatchlist(watchlistFile), /损坏/);
   {
@@ -731,7 +739,102 @@ try {
     assert.equal(installedPlugin(join(temp, "nothing")), undefined);
   }
 
-  console.log("dsh dashboard: snapshot, warmer freshness, failures, watchlist, security, assets, and package manifest passed");
+  // ---------- persistent Python worker pool ----------
+  {
+    const { PythonWorkerPool } = await import("../dsh/worker-pool.js");
+    const { resolvePython } = await import("../scripts/venv-python.mjs");
+    const { copyFileSync, mkdirSync, writeFileSync } = await import("node:fs");
+    const poolDir = join(temp, "worker-pool-tools");
+    mkdirSync(poolDir, { recursive: true });
+    copyFileSync(join(repoRoot, "tools", "_worker.py"), join(poolDir, "_worker.py"));
+    copyFileSync(join(repoRoot, "tools", "_subproc.py"), join(poolDir, "_subproc.py"));
+    copyFileSync(join(repoRoot, "tools", "_credentials.py"), join(poolDir, "_credentials.py"));
+    copyFileSync(join(repoRoot, "tools", "_paths.py"), join(poolDir, "_paths.py"));
+    writeFileSync(join(poolDir, "cli_budgets.json"), "{}\n");
+    writeFileSync(
+      join(poolDir, "probe.py"),
+      [
+        "import json, os, sys, time",
+        "def main():",
+        "    mode = sys.argv[1]",
+        "    if mode == 'sleep':",
+        "        time.sleep(30)",
+        "    if mode == 'crash':",
+        "        os._exit(2)",
+        "    print(json.dumps({'mode': mode, 'pid': os.getpid()}))",
+      ].join("\n") + "\n",
+    );
+    const fallbacks: string[] = [];
+    const pool = new PythonWorkerPool({
+      pythonBin: () => resolvePython(repoRoot),
+      toolsDir: poolDir,
+      fallback: async (script, args) => {
+        fallbacks.push(`${script}:${args[0]}`);
+        return JSON.stringify({ fallback: true });
+      },
+      maxIdle: 2,
+    });
+    try {
+      // 1. Warm reuse: consecutive calls share the same worker PID
+      const r1 = JSON.parse(await pool.run("probe.py", ["ok1"], 10_000));
+      const r2 = JSON.parse(await pool.run("probe.py", ["ok2"], 10_000));
+      assert.equal(r1.mode, "ok1");
+      assert.equal(r2.mode, "ok2");
+      assert.equal(r1.pid, r2.pid, "consecutive pooled calls reuse the same warm worker");
+
+      // 2. quotes and klines bypass the pool via fallback and evict idle workers to stay within maxIdle budget
+      const singleBudgetPool = new PythonWorkerPool({
+        pythonBin: () => resolvePython(repoRoot),
+        toolsDir: poolDir,
+        fallback: async (script, args) => {
+          fallbacks.push(`${script}:${args[0]}`);
+          return JSON.stringify({ fallback: true });
+        },
+        maxIdle: 1,
+      });
+      try {
+        const before = JSON.parse(await singleBudgetPool.run("probe.py", ["ok1"], 10_000));
+        const q = JSON.parse(await singleBudgetPool.run("stock_data.py", ["quotes", "600519"], 10_000));
+        const k = JSON.parse(await singleBudgetPool.run("stock_data.py", ["klines", "600519"], 10_000));
+        const after = JSON.parse(await singleBudgetPool.run("probe.py", ["ok2"], 10_000));
+        assert.equal(q.fallback, true);
+        assert.equal(k.fallback, true);
+        assert.notEqual(after.pid, before.pid, "fallback execution evicted the idle worker to stay within maxIdle=1");
+        assert.deepEqual(fallbacks, ["stock_data.py:quotes", "stock_data.py:klines"]);
+      } finally {
+        singleBudgetPool.dispose();
+      }
+
+      // 3. Mid-flight timeout kills worker and next call recovers on a fresh PID
+      const timedOut = JSON.parse(await pool.run("probe.py", ["sleep"], 150));
+      assert.ok(typeof timedOut.error === "string");
+      const r3 = JSON.parse(await pool.run("probe.py", ["after_timeout"], 10_000));
+      assert.equal(r3.mode, "after_timeout");
+      assert.notEqual(r3.pid, r1.pid, "timed-out worker is discarded and replaced");
+
+      // 4. Mid-flight AbortSignal cancels and cleans up worker
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 80);
+      const midAbort = JSON.parse(await pool.run("probe.py", ["sleep"], 10_000, ac.signal));
+      assert.ok(typeof midAbort.error === "string");
+
+      // 5. Worker crash (EOF/exit 2) recovers cleanly on next call
+      const crashed = JSON.parse(await pool.run("probe.py", ["crash"], 10_000));
+      assert.ok(typeof crashed.error === "string");
+      const r4 = JSON.parse(await pool.run("probe.py", ["after_crash"], 10_000));
+      assert.equal(r4.mode, "after_crash");
+
+      // 6. Pre-aborted signal rejects cleanly without spawning
+      const preAbort = new AbortController();
+      preAbort.abort();
+      const preRes = JSON.parse(await pool.run("probe.py", ["ok"], 10_000, preAbort.signal));
+      assert.ok(typeof preRes.error === "string");
+    } finally {
+      pool.dispose();
+    }
+  }
+
+  console.log("dsh dashboard: snapshot, warmer freshness, failures, watchlist, security, assets, worker pool, and package manifest passed");
 } finally {
   Date.now = realNow;
   rmSync(temp, { recursive: true, force: true });

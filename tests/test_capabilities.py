@@ -129,3 +129,19 @@ def test_monthly_trend_declares_only_tested_market_scope():
         assert "analyze_trend_strategy" in capabilities.get_capabilities(market)["supported"]
     for market in ("JP", "KR", "TW"):
         assert "analyze_trend_strategy" in {row["tool"] for row in capabilities.get_capabilities(market)["unsupported"]}
+
+
+def test_tool_dispatch_matches_capabilities_and_scripts():
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    tools_dir = root / "tools"
+    dispatch = json.loads((tools_dir / "tool_dispatch.json").read_text(encoding="utf-8"))
+    dsh_tools = set(json.loads((root / "tests" / "fixtures" / "dsh-tool-names.json").read_text(encoding="utf-8")))
+
+    assert set(dispatch) == dsh_tools == set(capabilities.TOOL_MATRIX)
+
+    for name, spec in dispatch.items():
+        script_path = tools_dir / spec["script"]
+        assert script_path.is_file(), f"{name}: missing script {spec['script']}"

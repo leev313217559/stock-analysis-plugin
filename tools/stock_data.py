@@ -25,6 +25,25 @@ from _stock_codes import (  # noqa: E402
     normalize_stock_code,
 )
 from _stock_codes import calc_limit_price as calc_limit_price  # noqa: E402
+from _stock_market_stats import (  # noqa: E402
+    _breadth_trade_date as _breadth_trade_date,
+)
+from _stock_market_stats import (  # noqa: E402
+    _clist_symbol,
+    cmd_market_stats,
+)
+from _stock_market_stats import (  # noqa: E402
+    _market_stats_a as _market_stats_a,
+)
+from _stock_market_stats import (  # noqa: E402
+    _market_stats_a_legu as _market_stats_a_legu,
+)
+from _stock_market_stats import (  # noqa: E402
+    _market_stats_clist as _market_stats_clist,
+)
+from _stock_market_stats import (  # noqa: E402
+    _market_stats_tradingview_hk as _market_stats_tradingview_hk,
+)
 from _subproc import (  # noqa: E402
     error_message,
     http_get,
@@ -74,7 +93,11 @@ class _ExchangeQuoteMissing(RuntimeError):
     """All attempted providers explicitly reported no quote."""
 
 
-def _failover(sources: list, label: str, evidence: bool = False):
+def _valid_quote_price(price) -> bool:
+    return type(price) in (int, float) and math.isfinite(price) and price > 0
+
+
+def _failover(sources: list, label: str, evidence: bool = False, *, require_price: bool = False):
     """Return first truthy result or aggregate errors, preserving unanimous quote misses.
 
     Sticky ordering (issue #25): for chains in _STICKY_CHAINS (keyed by the label
@@ -96,6 +119,8 @@ def _failover(sources: list, label: str, evidence: bool = False):
     for name, fn in sources:
         try:
             result = fn()
+            if require_price and (not isinstance(result, dict) or not _valid_quote_price(result.get("price"))):
+                raise ValueError("Invalid quote price")
             if result:
                 if chain in _STICKY_CHAINS and name != sticky:
                     _disk_cache_set(f"sticky-{chain}", name)
@@ -220,9 +245,11 @@ def _cn_code(symbol: str) -> str:
 
 def _parse_float(value):
     """Provider string field → float; empty/garbage → None (never raises)."""
+    if isinstance(value, bool):
+        return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -857,7 +884,7 @@ def _quote_longbridge(symbol: str) -> dict:
     q = quotes[0]
     timestamp = getattr(q, "timestamp", None)
     prev_close = float(q.prev_close) if q.prev_close else None
-    price = float(q.last_done) if q.last_done else None
+    price = _parse_float(q.last_done)
     return _clean_row(
         {
             "symbol": symbol,
@@ -963,7 +990,7 @@ def _quote_alphavantage(symbol: str) -> dict:
         {
             "symbol": symbol,
             "data_as_of": trading_day,
-            "price": float(gq.get("05. price", 0)),
+            "price": _parse_float(gq.get("05. price")),
             "change": float(gq.get("09. change", 0)),
             "change_pct": float(gq.get("10. change percent", "0").rstrip("%")),
             "volume": int(gq.get("06. volume", 0)),
@@ -975,7 +1002,18 @@ def _quote_alphavantage(symbol: str) -> dict:
     )
 
 
-def _yf_failover(symbol: str, yfinance, tencent, finnhub, longbridge, alphavantage, label: str, evidence: bool = False):
+def _yf_failover(
+    symbol: str,
+    yfinance,
+    tencent,
+    finnhub,
+    longbridge,
+    alphavantage,
+    label: str,
+    evidence: bool = False,
+    *,
+    require_price: bool = False,
+):
     """Shared HK/US/JP/KR/TW failover chain. HK: yfinance → tencent → finnhub → longbridge;
     US: yfinance → finnhub → longbridge → tencent → alphavantage; JP/KR/TW: yfinance only.
 
@@ -999,7 +1037,7 @@ def _yf_failover(symbol: str, yfinance, tencent, finnhub, longbridge, alphavanta
 
     kind = "kline" if label.startswith("kline") else "quote"
     capability = f"yf_{kind}_{market.lower()}" if market in ("HK", "US") else f"yf_{kind}_other"
-    return _failover(select_sources(capability, sources), label=label, evidence=evidence)
+    return _failover(select_sources(capability, sources), label=label, evidence=evidence, require_price=require_price)
 
 
 def kline_yf(symbol: str, period: str, count: int, evidence: bool = False) -> list:
@@ -1020,7 +1058,17 @@ def kline_yf(symbol: str, period: str, count: int, evidence: bool = False) -> li
     )
 
 
+def _kline_count(value: str) -> int:
+    # Keep invalid counts in the JSON error path instead of argparse's usage text.
+    try:
+        return int(re.sub(r"\.0+$", "", value))
+    except ValueError:
+        return 0
+
+
 def cmd_kline(args):
+    if args.count <= 0:
+        return {"error": "count must be a positive integer"}
     market = detect_market(args.symbol)
     # Round counts up so 30/60/80/120/250-bar callers share one fetch; the last intraday bar may be up to 60 s stale.
     bucket = next((b for b in (60, 120, 250) if args.count <= b), args.count)
@@ -1194,7 +1242,7 @@ def quote_a(symbol: str, evidence: bool = False) -> dict:
     if _A_PREFIXED_RE.fullmatch(symbol):
         sources = [("tencent", lambda: _quote_tencent(symbol)), ("sina", lambda: _quote_sina(symbol))]
         with socket_timeout(25):
-            return _failover(sources, label=f"quote_a:{symbol}", evidence=evidence)
+            return _failover(sources, label=f"quote_a:{symbol}", evidence=evidence, require_price=True)
     is_etf = normalize_stock_code(symbol)["is_etf"]
     sources = [
         ("tencent", lambda: _quote_tencent(symbol)),
@@ -1204,7 +1252,15 @@ def quote_a(symbol: str, evidence: bool = False) -> dict:
     ]
     chain = "quote_a_etf" if is_etf else "quote_a"
     with socket_timeout(25):
-        return _failover(sources, label=f"{chain}:{symbol}", evidence=evidence)
+        return _failover(sources, label=f"{chain}:{symbol}", evidence=evidence, require_price=True)
+
+
+def _yahoo_price(info: dict) -> float:
+    for field in ("regularMarketPrice", "currentPrice"):
+        price = _sanitize(info.get(field))
+        if _valid_quote_price(price):
+            return price
+    raise ValueError("No data for quote price")
 
 
 def _quote_yfinance(symbol: str) -> dict:
@@ -1212,14 +1268,14 @@ def _quote_yfinance(symbol: str) -> dict:
 
     t = yf.Ticker(_yf_hk_symbol(symbol))
     info = t.info
-    if not info or "regularMarketPrice" not in info:
+    if not info:
         raise ValueError(f"No data for {symbol}")
     return _clean_row(
         {
             "symbol": symbol,
             "data_as_of": _unix_quote_time(info.get("regularMarketTime")),
             "name": info.get("shortName"),
-            "price": info.get("regularMarketPrice") or info.get("currentPrice"),
+            "price": _yahoo_price(info),
             "change": info.get("regularMarketChange"),
             "change_pct": info.get("regularMarketChangePercent"),
             "volume": info.get("regularMarketVolume"),
@@ -1266,7 +1322,7 @@ def quote_yf(symbol: str, evidence: bool = False) -> dict:
     """HK/US/JP/KR/TW quote; see _yf_failover for the chain."""
     if symbol.upper() in _TENCENT_HK_INDEX:
         sources = [("tencent", lambda: {"symbol": symbol, **_quote_tencent_hk_index(symbol.upper())})]
-        return _failover(sources, label=f"quote_hk_index:{symbol}", evidence=evidence)
+        return _failover(sources, label=f"quote_hk_index:{symbol}", evidence=evidence, require_price=True)
     return _yf_failover(
         symbol,
         lambda: _quote_yfinance(symbol),
@@ -1276,6 +1332,7 @@ def quote_yf(symbol: str, evidence: bool = False) -> dict:
         lambda: _quote_alphavantage(symbol),
         label=f"quote:{symbol}",
         evidence=evidence,
+        require_price=True,
     )
 
 
@@ -1461,6 +1518,8 @@ def cmd_quotes(args):
 
 
 def cmd_klines(args):
+    if args.count <= 0:
+        return {"error": "count must be a positive integer"}
     return _batch(
         args.symbols,
         lambda symbol: cmd_kline(argparse.Namespace(symbol=symbol, period="daily", count=args.count)),
@@ -2632,7 +2691,7 @@ def _quote_tencent_hk_index(symbol: str) -> dict:
     Volume is omitted: the index feed's volume field has no confirmed unit."""
     f = _tencent_fields(f"r_{_TENCENT_HK_INDEX[symbol]}")
     price = _parse_float(f[3]) if len(f) > 34 else None
-    if price is None or price <= 0:
+    if not _valid_quote_price(price):
         raise ValueError(f"tencent returned no quote for {symbol}")
     return {
         "price": price,
@@ -2676,7 +2735,7 @@ def _cn_indices_eastmoney() -> dict:
     quotes = {}
     for row in _em_ulist(list(secids), "f2,f3,f4,f5,f6,f12,f13,f14,f15,f16,f17,f18,f124"):
         code = secids.get(f"{row.get('f13')}.{row.get('f12')}")
-        if code and _parse_float(row.get("f2")) is not None:
+        if code and _valid_quote_price(_parse_float(row.get("f2"))):
             quotes[code] = {
                 "name": row.get("f14"),
                 "data_as_of": _unix_quote_time(_parse_float(row.get("f124"))),
@@ -2684,11 +2743,11 @@ def _cn_indices_eastmoney() -> dict:
     return quotes
 
 
-def _cn_indices_tencent() -> dict:
-    """One qt.gtimg.cn batch request for every CN index (eastmoney refuses some datacenter IPs)."""
+def _cn_indices_tencent(codes: list[str]) -> dict:
+    """Fetch missing CN index prices in one batch."""
     quotes = {}
-    for code, fields in _tencent_batch_fields([code for code, _ in _CN_INDICES]).items():
-        if _parse_float(fields[3]):
+    for code, fields in _tencent_batch_fields(codes).items():
+        if code in codes and _valid_quote_price(_parse_float(fields[3])):
             row = _tencent_payload_row(fields, code)
             keys = (
                 "name",
@@ -2712,9 +2771,15 @@ def cmd_market_indices(args):
     try:
         if region == "cn":
             with socket_timeout(25):
-                quotes = _failover(
-                    [("eastmoney", _cn_indices_eastmoney), ("tencent", _cn_indices_tencent)], label="market_indices_cn"
-                )
+                quotes = {}
+                with contextlib.suppress(Exception):
+                    quotes = _cn_indices_eastmoney()
+                missing = [code for code, _ in _CN_INDICES if code not in quotes]
+                if missing:
+                    with contextlib.suppress(Exception):
+                        quotes.update(_cn_indices_tencent(missing))
+                if not quotes:
+                    return {"error": "market_indices_cn: no valid quotes from eastmoney or tencent"}
             return [
                 _clean_row({"code": code, **quotes[code]})
                 if code in quotes
@@ -2738,7 +2803,7 @@ def cmd_market_indices(args):
                         {
                             "code": sym,
                             "name": name,
-                            "price": info.get("regularMarketPrice"),
+                            "price": _yahoo_price(info),
                             "change": info.get("regularMarketChange"),
                             "change_pct": info.get("regularMarketChangePercent"),
                             "volume": info.get("regularMarketVolume"),
@@ -3616,342 +3681,6 @@ def cmd_chip_distribution(args):
 # --------------- market_stats ---------------
 
 
-def _clist_symbol(market: str, code) -> str:
-    code = str(code)
-    if market == "HK":
-        if not re.fullmatch(r"[0-9]{1,5}", code) or not int(code):
-            raise ValueError("invalid HK equity symbol")
-        return f"{code.zfill(5)}.HK"
-    return normalize_us_symbol(code) if market == "US" else code
-
-
-def _clist_change(market: str, item: dict) -> float | None:
-    raw = item.get("f3")
-    change = _parse_float(raw)
-    if market == "HK" and raw != "-" and (change is None or not math.isfinite(change)):
-        raise ValueError("invalid Eastmoney HK change")
-    return change
-
-
-def _clist_change_at(market: str, rank: int, desc: bool = True):
-    _, rows = _em_clist(market, "f3", "f3", page=rank, size=1, desc=desc)
-    if market == "HK" and len(rows) != 1:
-        raise ValueError("Eastmoney HK change rank unavailable")
-    return _clist_change(market, rows[0]) if rows else None
-
-
-def _leading_count(market: str, total: int, desc: bool) -> int:
-    """Ranks with a strictly positive (desc) / negative (asc) change, by binary search over single-row pages."""
-    lo, hi = 0, total
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        change = _clist_change_at(market, mid, desc) or 0
-        if change > 0 if desc else change < 0:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo
-
-
-def _movers(market: str, desc: bool) -> tuple:
-    total, rows = _em_clist(market, "f3", "f12,f14,f3", size=5, desc=desc)
-    if market == "HK" and (not total or len(rows) != min(5, total)):
-        raise ValueError("incomplete Eastmoney HK movers list")
-    movers = [
-        {"symbol": _clist_symbol(market, r.get("f12")), "name": r.get("f14"), "change_pct": _clist_change(market, r)}
-        for r in rows
-    ]
-    return total, movers if desc else movers[::-1]  # losers keep the old order: least negative first
-
-
-def _median_change(market: str, total: int, up: int, flat: int, counted: int):
-    """Median of the counted stocks; unchanged and unquoted rows rank between gainers and losers."""
-    if counted <= 0:
-        return None
-    k = (counted + 1) // 2
-    if up < k <= up + flat:
-        return 0.0
-    if not total:
-        return None
-    return _clist_change_at(market, k if k <= up else k + total - counted)
-
-
-_EM_LIMIT_POOL = {"ut": "7eea3edcaed734bea9cbfc24409ed989", "dpt": "wz.ztzt"}
-
-
-def _limit_samples(endpoint: str, sort: str, trade_date: str) -> list:
-    params = {**_EM_LIMIT_POOL, "Pageindex": 0, "pagesize": 5, "sort": sort, "date": trade_date}
-    body = _get_json(f"https://push2ex.eastmoney.com/{endpoint}", params)
-    data = _eastmoney_data(body, "limit samples")
-    if "data" not in body:
-        raise ValueError("Eastmoney limit samples unavailable")
-    pool = [] if data is None else data.get("pool")
-    reported_total = _parse_float(data.get("tc")) if data is not None else None
-    if pool is None and reported_total == 0:
-        pool = []
-    if not isinstance(pool, list) or (not pool and reported_total is not None and reported_total > 0):
-        raise ValueError("invalid Eastmoney limit samples")
-    return [
-        {
-            "symbol": p.get("c"),
-            "name": p.get("n"),
-            "change_pct": _sanitize(round(p["zdp"], 2) if isinstance(p.get("zdp"), (int, float)) else None),
-        }
-        for p in pool
-    ]
-
-
-def _breadth_trade_date(value) -> str | None:
-    # Eastmoney returns YYYYMMDD; LeGu embeds YYYY-MM-DD in display text.
-    dates = re.findall(r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{8})(?!\d)", str(value))
-    if len(dates) != 1:
-        return None
-    day = dates[0]
-    if len(day) == 8:
-        day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-    try:
-        return date.fromisoformat(day).isoformat()
-    except ValueError:
-        return None
-
-
-def _market_stats_a() -> dict:
-    """A-share breadth from eastmoney's 涨跌分布 (buckets ±11 are limit moves) — no per-stock rows."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    warnings = []
-
-    def optional(future, field, default):
-        try:
-            value = future.result() if future is not None else None
-            if value is not None:
-                return value
-        except Exception:
-            pass
-        warnings.append(f"{field} unavailable")
-        return default
-
-    turnover_secids = ["1.000001", "0.399001", "0.899050"]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        fenbu_f = pool.submit(_get_json, "https://push2ex.eastmoney.com/getTopicZDFenBu", _EM_LIMIT_POOL)
-        index_f = pool.submit(_em_ulist, turnover_secids, "f6")
-        gainers_f = pool.submit(_movers, "A", True)
-        losers_f = pool.submit(_movers, "A", False)
-        body = _eastmoney_data(fenbu_f.result(), "breadth distribution") or {}
-        buckets = {int(k): int(v) for item in body.get("fenbu") or [] for k, v in item.items()}
-        if not buckets:
-            raise ValueError("eastmoney breadth distribution unavailable")
-        index_rows = optional(index_f, "total_turnover", None)
-        gainers_total, gainers = optional(gainers_f, "top5_gainers", (0, []))
-        losers_total, losers = optional(losers_f, "top5_losers", (0, []))
-        total = gainers_total or losers_total
-
-    up = sum(v for k, v in buckets.items() if k > 0)
-    down = sum(v for k, v in buckets.items() if k < 0)
-    flat = buckets.get(0, 0)
-    trade_date = _breadth_trade_date(body.get("qdate"))
-    turnovers = (
-        [_parse_float(r.get("f6")) if isinstance(r, dict) else None for r in index_rows]
-        if isinstance(index_rows, list)
-        else []
-    )
-    complete_turnover = len(turnovers) == len(turnover_secids) and all(
-        value is not None and math.isfinite(value) for value in turnovers
-    )
-    if index_rows is not None and not complete_turnover:
-        warnings.append("total_turnover unavailable")
-
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        median_f = pool.submit(_median_change, "A", total, up, flat, up + down + flat)
-        zt_samples, dt_samples = [], []
-        if trade_date:
-            pool_date = trade_date.replace("-", "")
-            zt_f = pool.submit(_limit_samples, "getTopicZTPool", "fbt:asc", pool_date)
-            dt_f = pool.submit(_limit_samples, "getTopicDTPool", "fund:asc", pool_date)
-            zt_samples = optional(zt_f, "limit_up_samples", [])
-            dt_samples = optional(dt_f, "limit_down_samples", [])
-        else:
-            warnings.append("limit_up_samples and limit_down_samples unavailable: unknown trade date")
-        median_change = optional(median_f, "median_change_pct", None)
-
-    return {
-        "total_stocks": up + down + flat,
-        "up_count": up,
-        "down_count": down,
-        "flat_count": flat,
-        "limit_up_count": buckets.get(11, 0),
-        "limit_down_count": buckets.get(-11, 0),
-        "median_change_pct": median_change,
-        "total_turnover": round(sum(turnovers), 0) if complete_turnover else None,
-        "top5_gainers": gainers,
-        "top5_losers": losers,
-        "limit_up_samples": zt_samples,
-        "limit_down_samples": dt_samples,
-        "source": "eastmoney",
-        "trade_date": trade_date,
-        **({"warnings": warnings} if warnings else {}),
-    }
-
-
-def _market_stats_a_legu() -> dict:
-    """Legu (乐咕) A-share breadth as the eastmoney fallback (issue #115).
-
-    Provides up/down/flat and limit-up/down counts only; median, turnover and
-    per-stock mover/limit samples are eastmoney-only and stay null here."""
-    import akshare as ak
-
-    df = _akshare_retry(ak.stock_market_activity_legu)
-    if df is None or df.empty:
-        raise ValueError("legu market activity returned empty")
-    activity = {str(r["item"]).strip(): r["value"] for _, r in df.iterrows()}
-
-    def count(key):
-        v = _parse_float(activity.get(key))
-        return int(v) if v is not None else 0
-
-    up, down, flat = count("上涨"), count("下跌"), count("平盘")
-    if up + down + flat <= 0:
-        raise ValueError("legu market activity has no breadth counts")
-    return {
-        "total_stocks": up + down + flat,
-        "up_count": up,
-        "down_count": down,
-        "flat_count": flat,
-        "limit_up_count": count("涨停"),
-        "limit_down_count": count("跌停"),
-        "median_change_pct": None,
-        "total_turnover": None,
-        "top5_gainers": [],
-        "top5_losers": [],
-        "limit_up_samples": [],
-        "limit_down_samples": [],
-        "source": "legu",
-        "trade_date": _breadth_trade_date(activity.get("统计日期")),
-        "warnings": [
-            "LeGu breadth does not provide: median_change_pct, total_turnover, top5_gainers, top5_losers, "
-            "limit_up_samples, limit_down_samples"
-        ],
-    }
-
-
-def _market_stats_clist(market: str) -> dict:
-    """HK/US breadth: the up/down boundaries of the change-ranked list, found by binary search."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    total, gainers = _movers(market, True)
-    if not total:
-        raise ValueError(f"eastmoney {market} list unavailable")
-    # The two binary searches (~15 sequential requests each) and the loser list are independent.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        losers_f = pool.submit(_movers, market, False)
-        up_f, down_f = (pool.submit(_leading_count, market, total, rising) for rising in (True, False))
-        _, losers = losers_f.result()
-        up, down = up_f.result(), down_f.result()
-    flat = total - up - down
-    return {
-        "total_stocks": total,
-        "up_count": up,
-        "down_count": down,
-        "flat_count": flat,
-        "median_change_pct": _median_change(market, total, up, flat, total),
-        "top5_gainers": gainers,
-        "top5_losers": losers,
-        # No daily price limits; a turnover total would need every row.
-        **dict.fromkeys(("limit_up_count", "limit_down_count", "limit_up_samples", "limit_down_samples")),
-        "total_turnover": None,
-        "market": market,
-        "source": "eastmoney_rank",
-        "turnover_currency": "HKD" if market == "HK" else "USD",
-    }
-
-
-def _market_stats_tradingview_hk() -> dict:
-    """Fetch quoted HK breadth and movers with bounded, server-ranked requests."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    def ranked(operation, size, offset=0, order="desc"):
-        payload = _tradingview_scan(
-            "hongkong",
-            {
-                "columns": ["name", "description", "change"],
-                "filter": [*_TV_HK_STOCK_FILTERS, {"left": "change", "operation": operation, "right": 0}],
-                "sort": {"sortBy": "change", "sortOrder": order},
-                "range": [offset, offset + size],
-            },
-        )
-        count, data = payload.get("totalCount"), payload.get("data")
-        if (
-            type(count) is not int
-            or count < 0
-            or not isinstance(data, list)
-            or len(data) != min(size, max(0, count - offset))
-        ):
-            raise ValueError("invalid TradingView HK market breadth response")
-        rows = []
-        for item in data:
-            code, name, change = item["d"]
-            if not isinstance(change, (int, float)) or not math.isfinite(change):
-                raise ValueError("invalid TradingView HK market breadth row")
-            rows.append({"symbol": _clist_symbol("HK", code), "name": name, "change_pct": round(change, 4)})
-        return count, rows
-
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        up_f = pool.submit(ranked, "greater", 5)
-        down_f = pool.submit(ranked, "less", 5, order="asc")
-        flat_f = pool.submit(ranked, "equal", 1)
-        up, gainers = up_f.result()
-        down, losers = down_f.result()
-        flat, _ = flat_f.result()
-    total = up + down + flat  # Only quotes with a reported percent change count.
-    if not total:
-        raise ValueError("TradingView HK market breadth unavailable")
-    mid = (total + 1) // 2
-    median = 0.0
-    if mid <= up:
-        _, rows = ranked("greater", 1, mid - 1)
-        median = rows[0]["change_pct"] if rows else None
-    elif mid > up + flat:
-        _, rows = ranked("less", 1, total - mid, order="asc")
-        median = rows[0]["change_pct"] if rows else None
-    return {
-        "total_stocks": total,
-        "up_count": up,
-        "down_count": down,
-        "flat_count": flat,
-        "median_change_pct": median,
-        "top5_gainers": gainers,
-        "top5_losers": losers[::-1],
-        **dict.fromkeys(
-            ("limit_up_count", "limit_down_count", "limit_up_samples", "limit_down_samples", "total_turnover")
-        ),
-        "market": "HK",
-        "source": "tradingview_rank",
-        "turnover_currency": "HKD",
-    }
-
-
-def cmd_market_stats(args):
-    market = getattr(args, "market", "A")
-    try:
-        with socket_timeout(25):
-            if market == "HK":
-                stats = _failover(
-                    [("eastmoney", lambda: _market_stats_clist("HK")), ("tradingview", _market_stats_tradingview_hk)],
-                    label="market_stats_hk",
-                )
-            elif market == "A":
-                stats = _failover(
-                    [("eastmoney", _market_stats_a), ("legu", _market_stats_a_legu)],
-                    label="market_stats_a",
-                )
-            else:
-                stats = _market_stats_clist(market)
-        # The mean needs every stock's change; the key stays for the JSON contract.
-        return _clean_row({"avg_change_pct": None, **stats})
-    except Exception as e:
-        return {"error": error_message(e)}
-
-
 # --------------- fundamental_context ---------------
 
 
@@ -4474,7 +4203,7 @@ def _build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
     p_kline = add_sub("kline")
     p_kline.add_argument("symbol")
     p_kline.add_argument("--period", default="daily", choices=["daily", "weekly", "monthly"])
-    p_kline.add_argument("--count", type=int, default=60)
+    p_kline.add_argument("--count", type=_kline_count, default=60)
 
     p_quote = add_sub("quote")
     p_quote.add_argument("symbol")
@@ -4485,7 +4214,7 @@ def _build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
 
     p_klines = add_sub("klines")
     p_klines.add_argument("symbols", help=f"comma-separated, at most {QUOTES_MAX}; daily bars")
-    p_klines.add_argument("--count", type=int, default=30)
+    p_klines.add_argument("--count", type=_kline_count, default=30)
 
     p_fund_quote = add_sub("fund_quote")
     p_fund_quote.add_argument("symbol")
