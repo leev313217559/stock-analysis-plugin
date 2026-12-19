@@ -52,11 +52,12 @@ window.__ModuleLoader__.load({
       const size = props?.size ?? 18;
       return h("svg", {
         width: size, height: size, viewBox: "0 0 24 24", fill: "none",
-        stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round",
+        stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round",
         "aria-hidden": true,
       },
-      h("path", { d: "M4 19V9M4 7V5M4 21v-2M10 16V4M10 2V1M10 19v-3M16 18V8M16 6V4M16 21v-3M22 15V5M22 3V2M22 19v-4" }),
-      h("path", { d: "M2 9h4v10H2zM8 4h4v12H8zM14 8h4v10h-4zM20 5h4v10h-4z" }));
+      h("path", { d: "M4 14.5L9 10L13.2 12.4L19.5 6" }),
+      h("path", { d: "M16 6H19.5V9.5" }),
+      h("path", { d: "M5.5 19.5V16.5M10 19.5V14M14.5 19.5V15.5M19 19.5V11.5" }));
     }
 
     function apply(ctx: ClientContext) {
@@ -118,6 +119,7 @@ window.__ModuleLoader__.load({
 
       function DashboardPanel() {
         const ref = React.useRef<HTMLIFrameElement | null>(null);
+        const drag = React.useRef<HTMLDivElement | null>(null);
         const [src] = React.useState(() => (scheme ? `${SRC}?theme=${scheme}` : SRC));
         const [bg] = React.useState(() => palette().bg || "transparent");
         React.useEffect(() => {
@@ -127,11 +129,54 @@ window.__ModuleLoader__.load({
             if (frame) frames.delete(frame);
           };
         }, []);
-        return h("iframe", {
+        // Electron reads drag regions from the host document. Match the visible
+        // header up to the first action, including after scrolling or resizing.
+        React.useEffect(() => {
+          const frame = ref.current;
+          const region = drag.current;
+          if (!frame || !region) return;
+          let cleanup: (() => void) | undefined;
+          const sync = () => {
+            cleanup?.();
+            const bar = frame.contentDocument?.querySelector(".bar");
+            const actions = bar?.querySelector(".bar-actions");
+            const view = frame.contentWindow;
+            if (!bar || !actions || !view) return;
+            const update = () => {
+              region.style.width = actions.getBoundingClientRect().left + "px";
+              region.style.height = Math.max(0, bar.getBoundingClientRect().bottom) + "px";
+            };
+            const observer = new ResizeObserver(update);
+            observer.observe(bar);
+            observer.observe(actions);
+            view.addEventListener("resize", update);
+            view.addEventListener("scroll", update);
+            update();
+            cleanup = () => {
+              observer.disconnect();
+              view.removeEventListener("resize", update);
+              view.removeEventListener("scroll", update);
+            };
+          };
+          frame.addEventListener("load", sync);
+          sync();
+          return () => {
+            frame.removeEventListener("load", sync);
+            cleanup?.();
+          };
+        }, []);
+        const dashboard = h("iframe", {
           ref, src, title: "股票仪表盘", allow: "fullscreen", referrerPolicy: "no-referrer",
           onLoad: (event: { currentTarget: HTMLIFrameElement }) => post(event.currentTarget),
           style: { width: "100%", height: "100%", border: 0, display: "block", background: bg },
         });
+        if (document.documentElement.dataset.platform !== "darwin") return dashboard;
+        return h("div", { style: { position: "relative", height: "100%", width: "100%" } },
+          dashboard,
+          h("div", {
+            ref: drag, "data-window-drag": "", "aria-hidden": true,
+            style: { position: "absolute", top: 0, left: 0 },
+          }));
       }
 
       ctx.slots.inject("sidebar.panellist", () =>

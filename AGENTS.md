@@ -131,9 +131,9 @@ Things that are easy to undo by accident. File-level conflict rules stay in
 - Two **synthetic merges** (`6f3fb3c` recording `988404d`, `dd2dafa` recording
   `d9baf3b`/`af8c2dc`) have trees identical to their first parent. They exist
   only to move the merge base; never "unskip" them to restore
-  #98/#99/#105/#107. As of 2026-12-19 the merge base is `99cf721` (#127).
+  #98/#99/#105/#107. As of 2026-12-19 the merge base is `fa993ea` (#135).
 - Package version has stayed `0.2.11` and is decoupled from upstream tags (which
-  are up to `v0.2.19`); releases are manual `custom-v*` and set the version via
+  are up to `v0.2.20`); releases are manual `custom-v*` and set the version via
   `scripts/sync-version.sh`. Do not bump it casually in a merge.
 
 ### Merge traps already paid for

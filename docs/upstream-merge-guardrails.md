@@ -18,7 +18,7 @@ If this file and an upstream README/AGENTS/doc disagree, this file and the
    Every model tool is an inline `defineTool(...)` / `pyTool(...)` block in
    `dsh/index.ts`, with its own `keywords`. Do not switch to upstream's shared
    `tool_schemas.json` + `tool-calls.mjs` indirection.
-3. **Current tool count is 77 and skills count is 22.**
+3. **Current tool count is 83 and skills count is 26.**
    The canonical names are in `tests/fixtures/dsh-tool-names.json`. The
    generated keyword inventory is `docs/tool-keywords.md`.
 4. **The dashboard is a fork-specific UI, not upstream's dashboard.**
@@ -70,6 +70,7 @@ If this file and an upstream README/AGENTS/doc disagree, this file and the
 | upstream #111 | Accepted: new inline `analyze_intraday_t0` (tool count 77) and its `intraday-support-t0` skill (22 total), opt-in `liquidity_a`/`liquidity_hk` groups on `get_macro_anchors`, report `macro_liquidity` schema/templates, and the shared `JsonArgumentParser`/`socket_timeout` refactor. Host adapters, `tool_schemas.json`, `tool-calls.mjs` and upstream dashboard/UI changes were not taken. |
 | upstream #112 | Accepted: thread-local pooled HTTP (`http_get`/`http_post` with keep-alive and no response-cookie persistence), batched quotes/calendar, parallel hot-path I/O, dashboard static-asset ETag/304 and watchlist stat caching, per-region quote batches. Skipped: reintroduced Brave/Bocha/SerpAPI clients, old adanos `/sentiment/*` Bearer routes, upstream AGENTS/perf-skill guidance, and `sparkCache` UI caching that the fork does not have. |
 | upstream #116–#127 | Accepted: sina/legu fallbacks for sector_flow and A-share market_stats, hardened market data/backtests, main/retail capital-flow split + score, DSH 0.3 `AgentToolRegistry` discovery (with legacy `when`), Python `tool_dispatch.json`/worker pooling and module splits. Skipped: reintroduced baostock/TIAA, upstream multi-host files/CI, removed search providers, and upstream web dashboard/module UI (fork dashboard kept; upstream web helper modules remain unused). |
+| upstream #128–#135 | Accepted: dashboard worker pool (`dsh/worker-pool.ts`) wired into fork registration, Python backtest/stock_data/module splits, portfolio/quote/watchlist fixes, six new stateless research tools + four skills (83 tools/26 skills), analyst consensus/surprise/financial quality/reverse DCF, DSH client drag fixes, icon/locale metadata and report templates. Skipped: host files/CI, upstream web UI (fork app/index/style kept), upstream dependency refresh (`tools/requirements.txt` and root deps kept at fork versions), README rewrite, and upstream `*` peer policy is taken only in `dsh/package.json`. |
 
 The inventory below describes the **current** state; the chronology is for
 understanding why a later upstream change may conflict.
@@ -105,7 +106,7 @@ Rules for these commits:
   a synthetic merge or use it to justify restoring skipped code.
 
 A future upstream merge should use the latest upstream tip already recorded in
-this history (`99cf721` as of 2026-12-19, or newer once merged) as the merge
+this history (`fa993ea` as of 2026-12-19, or newer once merged) as the merge
 base. It must still resolve conflicts by the rules below; the synthetic merges
 only remove the misleading "behind N" state and the need to revisit the same
 skipped commits.
@@ -127,12 +128,12 @@ skipped commits.
 
 | Customization | Current files / behavior | Merge rule |
 |---|---|---|
-| Inline tool definitions | `dsh/index.ts` has 77 inline tool blocks with `script`/`argv`, output renderers and `keywords`; no shared schema lookup | New upstream tools must be ported manually into inline blocks. Never replace `dsh/index.ts` with upstream's schema-driven adapter. |
+| Inline tool definitions | `dsh/index.ts` has 83 inline tool blocks with `script`/`argv`, output renderers and `keywords`; no shared schema lookup | New upstream tools must be ported manually into inline blocks. Never replace `dsh/index.ts` with upstream's schema-driven adapter. |
 | Inline keyword metadata | Each tool has `keywords`; discovery derives the alias index from them | Preserve keywords when porting a tool; update `docs/tool-keywords.md` via the export script. |
 | Eager core tools | `dsh/discovery.ts` `CORE_TOOLS`: `get_quote`, `get_kline`, `get_market_indices`, `get_market_stats`, `get_market_review`, `get_sector_rankings`, `get_limit_up_pool`, `get_macro_anchors`, `detect_market_regime`, `get_capital_flow`, `get_technical_analysis`, `get_news` stay visible without search | Do not merge upstream's discovery wholesale; keep core-eager behavior. |
 | DSH discovery API | `dsh/discovery.ts` supports 0.3 `AgentToolRegistry` (with `ctx.tools.include`/refresh) and the upstream 0.2.2 `when` fallback; root dev deps are 0.3.0-rc.2 | Keep both paths; do not restore removed `ToolRegistrationOptions`/`ctx.tools.resolve()`/`schemas()` hooks or narrow the upstream peer ranges. |
 | Chinese-normalized discovery | `stock_tool_search` normalizes Chinese functional terms, keeps finance abbreviations/codes, uses weighted terms, bigrams and an alias table | Preserve. Upstream's simpler scoring/description must not overwrite it. |
-| Tool count is coupled | `dsh/index.ts` (77) + `tests/fixtures/dsh-tool-names.json` (77) + `tests/test_dsh_discovery.ts` (77) + `scripts/export-tool-keywords.mjs` hardcoded 77 + README/AGENTS/dsh README counts | When upstream adds/removes a tool, update **all** of these in the same change. |
+| Tool count is coupled | `dsh/index.ts` (83) + `tests/fixtures/dsh-tool-names.json` (83) + `tests/test_dsh_discovery.ts` (83) + `scripts/export-tool-keywords.mjs` hardcoded 83 + README/AGENTS/dsh README counts | When upstream adds/removes a tool, update **all** of these in the same change. |
 | Tool names without host manifest | `tests/fixtures/dsh-tool-names.json` replaces upstream's use of `openclaw/openclaw.plugin.json` | Keep the fixture; do not restore manifest reads in dsh tests. |
 | Keyword tooling | `scripts/audit-tool-keywords.mjs`, `scripts/export-tool-keywords.mjs`, `scripts/lib/tool-keywords.mjs`, `docs/tool-keywords.md`, `tests/fixtures/tool-search-cases.json` | Keep; port data changes only. `export` must fail if the count/parser is wrong, not silently truncate. |
 | dsh research presets | `dsh/research-role.ts`, `dsh/research.patch.yml`, `dsh/deepseek-search.patch.yml`; package ids use the fork package name | Preserve fork package ids in patch files. |
@@ -191,7 +192,7 @@ skipped commits.
 
 These are fork-specific and must not be dropped when taking upstream test changes:
 
-- `tests/fixtures/dsh-tool-names.json` (77 names)
+- `tests/fixtures/dsh-tool-names.json` (83 names)
 - `tests/fixtures/tool-search-cases.json`
 - `tests/fixtures/contracts/` + `tests/test_output_contracts.py`
 - `tests/test_akshare_api_compat.py`
@@ -349,7 +350,7 @@ temporary branch after merging.
 5. If needed, add `tools/capabilities.py` matrix entry and `get_cds_index`-style
    market support.
 6. Update:
-   - `tests/test_dsh_discovery.ts` (`77` → new count)
+   - `tests/test_dsh_discovery.ts` (`83` → new count)
    - `scripts/export-tool-keywords.mjs` hardcoded expected count
    - `README.md`, `AGENTS.md`, `dsh/README.md` counts
 7. Run `npm run export:keywords` and `npm run audit:keywords`.

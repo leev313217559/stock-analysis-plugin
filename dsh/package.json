@@ -2,6 +2,7 @@
   "name": "@leev313217559/dsh-stock-analysis",
   "version": "0.2.11",
   "description": "DeepSeek Harness (dsh) plugin for stock analysis, screening, and strategy backtesting across A/HK/US/JP/KR/TW markets",
+  "icon": "./icon.svg",
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
@@ -10,7 +11,9 @@
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./research-role": "./dist/research-role.js",
     "./research.patch.yml": "./research.patch.yml",
-    "./deepseek-search.patch.yml": "./deepseek-search.patch.yml"
+    "./deepseek-search.patch.yml": "./deepseek-search.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "dsh": {
     "bundle": {
@@ -31,6 +34,8 @@
   },
   "files": [
     "dist/",
+    "icon.svg",
+    "locale/*.json",
     "research.patch.yml",
     "deepseek-search.patch.yml",
     "cordis.patch.yml",
@@ -61,7 +66,7 @@
   "license": "MIT",
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-skill": "^0.0.1-rc.1 || ^0.1.7-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-rc.4 || ^0.3.0-rc.1",
-    "@deepseek-ai/dsh-tools": "^0.0.1-rc.1 || ^0.1.7-rc.1 || ^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.2.2-rc.4 || ^0.3.0-rc.1"
+    "@deepseek-ai/dsh-skill": "*",
+    "@deepseek-ai/dsh-tools": "*"
   }
 }

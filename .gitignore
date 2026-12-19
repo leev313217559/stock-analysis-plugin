@@ -39,6 +39,7 @@ node_modules/
 !tests/fixtures/analysis_quality.json
 !tests/fixtures/stateless_analysis.json
 !tests/fixtures/trend_temperature.json
+!dsh/locale/*.json
 !strategies/**/*.yaml
 
 # Env
