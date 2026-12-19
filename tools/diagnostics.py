@@ -60,9 +60,6 @@ PROVIDERS = {
 # service -> (category, import_name, required_env_vars, note)
 SERVICES = {
     "tavily": ("search", "requests", ["TAVILY_API_KEY"], "Tavily web search"),
-    "brave": ("search", "requests", ["BRAVE_API_KEY"], "Brave web search"),
-    "serpapi": ("search", "requests", ["SERPAPI_KEY"], "SerpAPI Google search"),
-    "bocha": ("search", "requests", ["BOCHA_API_KEY"], "Bocha AI search"),
     "searxng": ("search", "requests", ["SEARXNG_BASE_URLS"], "Self-hosted SearXNG fallback (comma-separated URLs)"),
     "sec_edgar": ("filings", "requests", ["SEC_USER_AGENT"], "SEC EDGAR 13F / Form 4 / US DCF & valuation"),
     "cninfo": ("filings", "requests", [], "CNINFO A-share official announcements, no auth"),

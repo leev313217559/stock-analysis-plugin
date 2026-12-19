@@ -7,11 +7,11 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@deepseek-ai/cordis";
-import { defineTool, type InferArgs, type ParameterSchemaSpec } from "@deepseek-ai/dsh-tools";
+import { defineTool, type InferArgs, type ParameterSchemaSpec, type ToolDefinition } from "@deepseek-ai/dsh-tools";
 // Type-only import: pulls in the `Context.skills` service augmentation.
 import type {} from "@deepseek-ai/dsh-skill";
 import { resolvePython, venvPythonPath } from "../scripts/venv-python.mjs";
-import { createToolDiscovery } from "./discovery.js";
+import { registerStockTools } from "./discovery.js";
 import { registerDashboard } from "./dashboard.js";
 
 // Indirected so tests can replace the executor without touching node:child_process.
@@ -59,7 +59,6 @@ const textOutput = {
   render: (_args: unknown, value: string) => [{ type: "text" as const, text: value }],
 };
 
-type ToolDefinition = Parameters<Context["tools"]["register"]>[0];
 type KeywordedTool = ToolDefinition & {keywords: readonly string[]};
 
 function keyworded(tool: ToolDefinition, keywords: readonly string[]): KeywordedTool {
@@ -144,7 +143,8 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
   if (config.toolDiscovery !== undefined && typeof config.toolDiscovery !== "boolean") {
     throw new TypeError("toolDiscovery must be a boolean");
   }
-  const discovery = config.toolDiscovery === false ? undefined : createToolDiscovery(ctx);
+  const tools: ToolDefinition[] = [];
+  const keywordsByName = new Map<string, readonly string[]>();
   const register = (definition: KeywordedTool) => {
     const {keywords, ...toolDefinition} = definition;
     const tool = {
@@ -152,7 +152,8 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
       execute: (args: unknown, exec: Parameters<typeof toolDefinition.execute>[1]) =>
         callSignal.run(exec?.signal, () => toolDefinition.execute(withoutNulls(args), exec)),
     };
-    return discovery ? discovery(tool, keywords) : ctx.tools.register(tool);
+    tools.push(tool);
+    keywordsByName.set(tool.name, keywords);
   };
   register(
     pyTool({
@@ -2939,4 +2940,5 @@ export function apply(ctx: Context, config: {toolDiscovery?: boolean} = {}) {
 
   registerDashboard(ctx, runPy);
   registerSkills(ctx);
+  return registerStockTools(ctx, tools, config.toolDiscovery !== false, keywordsByName);
 }

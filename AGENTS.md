@@ -70,9 +70,9 @@ Hard rules:
   `tools/tool_schemas.json`, or their tests/docs/workflows.
 - Keep tool definitions **inline** in `dsh/index.ts` (currently 77 tools) with
   inline `keywords`. Do not adopt upstream's shared schema indirection.
-- Keep `dsh/discovery.ts` on the DSH 0.3 `AgentToolRegistry` API and keep
-  `dsh/package.json` `engines.dsh` current; do not restore the removed 0.2.x
-  `when`/`resolve`/`schemas` discovery hooks.
+- Keep `dsh/discovery.ts` compatible with DSH 0.3 `AgentToolRegistry` and the
+  upstream 0.2.2 `when` fallback; do not restore removed `resolve()`/`schemas()`
+  discovery hooks or narrow the upstream peer range.
 - Keep the fork dashboard, not upstream's: A-share breadth only, no HK/US
   breadth or `#pulse`; 120-day watchlist/index charts + intraday/MA/volume/
   OHLC; settings editor; version hint; batch quotes/klines. Do not replace
@@ -109,9 +109,9 @@ Things that are easy to undo by accident. File-level conflict rules stay in
   and `.venv` are symlinks listed in `.git/info/exclude`. Do not move or rename
   the repo; do not `git clean -xdf` (`dist/` and `.venv/` are ignored build
   state).
-- The plugin requires DSH 0.3.0-rc.2+ (`engines.dsh`) and uses the
-  `AgentToolRegistry` discovery API; `register(tool, {when})`, `tools.resolve()`
-  and `schemas()` from 0.2.x are gone. After editing `dsh/*.ts`
+- The plugin supports DSH 0.3.0-rc.1+ via `AgentToolRegistry` (with the upstream
+  0.2.2 `when` fallback); old `tools.resolve()`/`schemas()` discovery hooks are
+  removed in 0.3. After editing `dsh/*.ts`
   or the dashboard, run `npm run build:dsh` and restart/reload dsh, otherwise
   the old bundle keeps running. Python tools are spawned per call, so
   `tools/*.py` changes apply immediately.
@@ -131,9 +131,9 @@ Things that are easy to undo by accident. File-level conflict rules stay in
 - Two **synthetic merges** (`6f3fb3c` recording `988404d`, `dd2dafa` recording
   `d9baf3b`/`af8c2dc`) have trees identical to their first parent. They exist
   only to move the merge base; never "unskip" them to restore
-  #98/#99/#105/#107. As of 2026-12-06 the merge base is `c392714` (#112).
+  #98/#99/#105/#107. As of 2026-12-19 the merge base is `99cf721` (#127).
 - Package version has stayed `0.2.11` and is decoupled from upstream tags (which
-  are up to `v0.2.17`); releases are manual `custom-v*` and set the version via
+  are up to `v0.2.19`); releases are manual `custom-v*` and set the version via
   `scripts/sync-version.sh`. Do not bump it casually in a merge.
 
 ### Merge traps already paid for

@@ -1,13 +1,15 @@
 import os
 import socket
 
+# Import before provider mocks and worker threads can overlap sys.modules edits.
+import exchange_calendars  # noqa: F401
+
 # The upstream suite encodes the full provider chains (keyed legs, efinance/baidu
 # backstops). Production defaults to DATA_SOURCE_PROFILE=lean; profile selection is
 # covered by tests/test_source_profiles.py, which overrides this per test.
 os.environ.setdefault("DATA_SOURCE_PROFILE", "full")
 # Keep tests hermetic: never read the developer's real credential file.
 os.environ.setdefault("STOCK_ANALYSIS_ENV_FILE", os.devnull)
-
 import numpy as np
 import pandas as pd
 import pytest

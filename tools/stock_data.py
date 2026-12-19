@@ -17,6 +17,14 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _cache import CACHE_DIR, DAY, WEEK, atomic_write, cached, cached_values  # noqa: E402
+from _stock_codes import (  # noqa: E402
+    _A_INDEX_RE,
+    _A_PREFIXED_RE,
+    _TENCENT_HK_INDEX,
+    detect_market,
+    normalize_stock_code,
+)
+from _stock_codes import calc_limit_price as calc_limit_price  # noqa: E402
 from _subproc import (  # noqa: E402
     error_message,
     http_get,
@@ -28,72 +36,16 @@ from _subproc import (  # noqa: E402
 )
 from trading_calendar import market_now  # noqa: E402
 
-# Explicitly exchange-prefixed A-share codes (sh600519 / sz000858 / bj920001).
-# Bare 6-digit codes are always stocks; the prefix is the disambiguation escape
-# hatch for index codes (sh000001 = 上证指数, not 平安银行).
-_A_PREFIXED_RE = re.compile(r"(?:sh|sz|bj)\d{6}", re.IGNORECASE)
 
+def _ak_any(*names):
+    """Return the first installed akshare callable (akshare renames APIs often)."""
+    import akshare as ak
 
-class _QuoteMissing(ValueError):
-    """The provider answered but has no quote for this code."""
-
-
-_A_INDEX_RE = re.compile(r"(?:sh000\d{3}|sz399\d{3})", re.IGNORECASE)
-# Yahoo has no Hang Seng Tech index; Tencent serves its live quote and daily history.
-_TENCENT_HK_INDEX = {"^HSTECH": "hkHSTECH"}
-
-
-def detect_market(symbol: str) -> str:
-    s = symbol.upper()
-    if _A_PREFIXED_RE.fullmatch(symbol):
-        return "A"
-    if s.endswith(".HK"):
-        return "HK"
-    if s.endswith(".T"):
-        return "JP"
-    if s.endswith((".KS", ".KQ")):
-        return "KR"
-    if s.endswith((".TW", ".TWO")):
-        return "TW"
-    if re.match(r"^\d{6}$", symbol):
-        return "A"
-    return "US"
-
-
-def normalize_stock_code(symbol: str) -> dict:
-    """Classify A-share stock code into board/type with limit-up/down ratio."""
-    info = {"market": detect_market(symbol), "board": "main", "is_etf": False, "limit_pct": 0.10}
-    if info["market"] != "A":
-        info["limit_pct"] = None
-        return info
-
-    prefix2 = symbol[:2]
-    prefix3 = symbol[:3]
-
-    if prefix3 == "688":
-        info["board"] = "STAR"
-        info["limit_pct"] = 0.20
-    elif prefix2 == "30":
-        info["board"] = "ChiNext"
-        info["limit_pct"] = 0.20
-    elif prefix2 in ("92", "43", "81", "82", "83", "87", "88"):
-        info["board"] = "BSE"
-        info["limit_pct"] = 0.30
-    elif prefix2 in ("51", "52", "56", "58", "15", "16", "18"):
-        info["is_etf"] = True
-        info["board"] = "ETF"
-        info["limit_pct"] = None
-
-    return info
-
-
-def calc_limit_price(pre_close: float, ratio: float, direction: str = "up") -> float:
-    """Calculate limit-up or limit-down price with decimal round-half-up."""
-    from decimal import ROUND_HALF_UP, Decimal
-
-    sign = 1 if direction == "up" else -1
-    price = Decimal(str(pre_close)) * (1 + sign * Decimal(str(ratio)))
-    return float(price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    for name in names:
+        fn = getattr(ak, name, None)
+        if fn is not None:
+            return fn
+    raise AttributeError(f"akshare provides none of: {', '.join(names)}")
 
 
 # Chains that get sticky ordering: the CN free-source chains, where failures are
@@ -114,8 +66,16 @@ _STICKY_CHAINS = {
 }
 
 
+class _QuoteMissing(ValueError):
+    """The provider answered but has no quote for this code."""
+
+
+class _ExchangeQuoteMissing(RuntimeError):
+    """All attempted providers explicitly reported no quote."""
+
+
 def _failover(sources: list, label: str, evidence: bool = False):
-    """Return first truthy result; else raise RuntimeError aggregating each source's error.
+    """Return first truthy result or aggregate errors, preserving unanimous quote misses.
 
     Sticky ordering (issue #25): for chains in _STICKY_CHAINS (keyed by the label
     before ":"), the last winning source is tried first next time; the rest keep
@@ -132,6 +92,7 @@ def _failover(sources: list, label: str, evidence: bool = False):
             first = "tencent" if chain == "quote_a" else sticky
             sources = sorted(sources, key=lambda s: (s[0] != first, s[0] != sticky))
     errors = []
+    misses = 0
     for name, fn in sources:
         try:
             result = fn()
@@ -155,9 +116,17 @@ def _failover(sources: list, label: str, evidence: bool = False):
                             )
                 return result
         except Exception as e:
-            errors.append(f"{name}: {type(e).__name__}: {scrub_secrets(str(e))}")
+            misses += isinstance(e, _QuoteMissing)
+            # Bound each provider's message before joining: cmd handlers run the
+            # aggregate through error_message (300-char cap), so an unbounded first
+            # error would truncate away the later providers' diagnostics entirely.
+            detail = scrub_secrets(str(e))
+            if len(detail) > 140:
+                detail = detail[:137] + "..."
+            errors.append(f"{name}: {type(e).__name__}: {detail}")
     if errors:
-        raise RuntimeError(f"{label}: {'; '.join(errors)}")
+        error_type = _ExchangeQuoteMissing if misses == len(sources) else RuntimeError
+        raise error_type(f"{label}: {'; '.join(errors)}")
     return None
 
 
@@ -238,17 +207,6 @@ def _kline_efinance(symbol: str, period: str, count: int) -> list:
 # kills the whole A-share chain. Tencent (qt.gtimg.cn) and Sina (hq.sinajs.cn) are
 # independent quote endpoints needing no credentials; both cover stocks, ETFs,
 # indices and BSE codes.
-
-
-def _ak_any(*names):
-    """Return the first installed akshare callable (akshare renames APIs often)."""
-    import akshare as ak
-
-    for name in names:
-        fn = getattr(ak, name, None)
-        if fn is not None:
-            return fn
-    raise AttributeError(f"akshare provides none of: {', '.join(names)}")
 
 
 def _cn_code(symbol: str) -> str:
@@ -510,6 +468,9 @@ def _quote_sina(symbol: str) -> dict:
         headers={"Referer": "https://finance.sina.com.cn"},
         timeout=10,
     )
+    resp.raise_for_status()
+    if resp.content.strip() == f'var hq_str_{code}="";'.encode():
+        raise _QuoteMissing(f"sina returned no quote for {symbol}")
     f = _gbk_var_payload(resp.content).split(",")
     if len(f) < 10 or not f[0]:
         raise ValueError(f"sina returned no quote for {symbol}")
@@ -1109,15 +1070,43 @@ def _em_secid(symbol: str) -> str:
     return f"{1 if code[:2] == 'sh' else 0}.{code[2:]}"
 
 
+def _eastmoney_data(body: dict, label: str):
+    if not isinstance(body, dict) or body.get("rc") not in (None, 0, "0"):
+        raise ValueError(f"Eastmoney {label} unavailable")
+    return body.get("data")
+
+
 def _em_ulist(secids: list, fields: str) -> list:
-    data = _get_json("ulist.np/get", {"fltt": 2, "invt": 2, "secids": ",".join(secids), "fields": fields}).get("data")
-    return (data or {}).get("diff") or []
+    body = _get_json("ulist.np/get", {"fltt": 2, "invt": 2, "secids": ",".join(secids), "fields": fields})
+    return (_eastmoney_data(body, "quote list") or {}).get("diff") or []
 
 
 def _em_clist(market: str, fid: str, fields: str, page: int = 1, size: int = _EM_PAGE, desc: bool = True):
     """One ranked page of a market list → (universe total, rows); pn is a page index of size pz."""
     params = {"np": 1, "fltt": 2, "invt": 2, "fs": _EM_FS[market], "fid": fid, "po": int(desc), "pn": page, "pz": size}
-    data = _get_json("clist/get", {**params, "fields": fields}).get("data") or {}
+    body = _get_json("clist/get", {**params, "fields": fields})
+    data = _eastmoney_data(body, "ranked list")
+    if market == "A" and fid == "f3":  # The breadth consumers distinguish failed fields from empty ones.
+        total_value = _parse_float(data.get("total")) if isinstance(data, dict) else None
+        if total_value is None or not total_value.is_integer() or total_value < 0:
+            raise ValueError("Eastmoney A-share change ranks unavailable")
+        rows = data.get("diff")
+        reported_total = int(total_value)
+        if rows is None and reported_total == 0:
+            rows = []
+        expected_count = min(size, max(0, reported_total - (page - 1) * size))
+        if not isinstance(rows, list) or len(rows) != expected_count:
+            raise ValueError("incomplete Eastmoney A-share change ranks")
+        needs_symbol = "f12" in fields.split(",")
+        for row in rows:
+            if not isinstance(row, dict) or (needs_symbol and not row.get("f12")):
+                raise ValueError("invalid Eastmoney A-share change rank")
+            raw_change = row.get("f3")
+            change = _parse_float(raw_change)
+            if raw_change != "-" and (change is None or not math.isfinite(change)):
+                raise ValueError("invalid Eastmoney A-share change rank")
+        return reported_total, rows
+    data = data or {}
     return int(data.get("total") or 0), data.get("diff") or []
 
 
@@ -1323,15 +1312,24 @@ def _quote_stale_marker(market: str):
 
 
 def cmd_quote(args):
+    watchlist = getattr(args, "watchlist", False)
     # detect_market reads every ^index as US; known region indices keep their own calendar for freshness.
     market = next(
         (region.upper() for region, symbols in _REGION_INDEX_SYMBOLS.items() if args.symbol.upper() in symbols),
         None,
     ) or detect_market(args.symbol)
+    # Preserve explicit exchange prefixes for stocks and indices sharing a fund code.
+    fund_fallback = watchlist and re.fullmatch(r"[0-9]{6}", args.symbol)
+    symbol = _cn_code(args.symbol) if fund_fallback else args.symbol
     try:
-        result = quote_a(args.symbol, evidence=True) if market == "A" else quote_yf(args.symbol, evidence=True)
+        result = quote_a(symbol, evidence=True) if market == "A" else quote_yf(symbol, evidence=True)
     except Exception as e:
         result = {"error": error_message(e)}
+        if fund_fallback and isinstance(e, _ExchangeQuoteMissing):
+            fund = cmd_fund_quote(args, trend_count=30)
+            if "error" in fund:
+                return {"error": f"fund_quote:{args.symbol}: {fund['error']}"}
+            return fund
     # Exchange quotes cannot see open-end funds. Stock-only prefixes (SH 60/68, ChiNext 30, BSE) keep the bare error.
     if (
         isinstance(result, dict)
@@ -1344,6 +1342,8 @@ def cmd_quote(args):
         )
         return result
     if isinstance(result, dict) and "error" not in result:
+        if fund_fallback and "symbol" in result:
+            result["symbol"] = args.symbol
         marker = _quote_stale_marker(market)
         if marker:
             result.update(marker)
@@ -1415,6 +1415,7 @@ _DEFAULT_QUOTE_TENCENT = _quote_tencent
 
 
 def cmd_quotes(args):
+    watchlist = getattr(args, "watchlist", False)
     deadline = time.monotonic() + QUOTES_DEADLINE
     prefetch_handle = None
     before_slot = None
@@ -1450,7 +1451,7 @@ def cmd_quotes(args):
     try:
         return _batch(
             args.symbols,
-            lambda symbol: cmd_quote(argparse.Namespace(symbol=symbol)),
+            lambda symbol: cmd_quote(argparse.Namespace(symbol=symbol, watchlist=watchlist)),
             "quote",
             deadline=deadline,
             before_slot=before_slot,
@@ -1469,107 +1470,335 @@ def cmd_klines(args):
 
 # --------------- open-end fund quote ---------------
 
-# Re-export the shared fund helpers; TIAA/advisory helpers are intentionally not imported.
-from _fund_data import _fund_js_value, _fund_nav_date, fund_pingzhong_js  # noqa: E402
+
+from _fund_data import cmd_fund_quote as _cmd_fund_quote_impl  # noqa: E402
+from _fund_data import (  # noqa: E402
+    fund_pingzhong_js,
+)
 
 
-def cmd_fund_quote(args):
-    symbol = args.symbol
-    if not re.fullmatch(r"\d{6}", symbol):
-        return {"error": "open-end fund symbol must be exactly 6 digits"}
-    try:
-        text = fund_pingzhong_js(symbol)
-        if _fund_js_value(text, "fS_code") != symbol:
-            raise ValueError(f"eastmoney returned a different fund for {symbol}")
-        name = _fund_js_value(text, "fS_name")
-        nav_rows = _fund_js_value(text, "Data_netWorthTrend")
-        accumulated_rows = _fund_js_value(text, "Data_ACWorthTrend")
-        if not nav_rows:
-            raise ValueError(f"eastmoney returned no NAV for {symbol}")
-        latest = nav_rows[-1]
-        nav_date = _fund_nav_date(latest["x"])
-        accumulated_by_date = {_fund_nav_date(row[0]): row[1] for row in accumulated_rows}
-        today = _cn_now().date().isoformat()
-        result = _clean_row(
-            {
-                "symbol": symbol,
-                "name": name,
-                "asset_type": "open_end_fund",
-                "nav": latest.get("y"),
-                "accumulated_nav": accumulated_by_date.get(nav_date),
-                "change_pct": latest.get("equityReturn"),
-                "nav_date": nav_date,
-                "data_as_of": nav_date,
-                "as_of": nav_date,
-                "as_of_basis": "provider",
-                "stale": nav_date < today,
-                "source": "eastmoney",
-                "source_url": f"https://fund.eastmoney.com/{symbol}.html",
-                "fetched_at": datetime.now(timezone.utc).isoformat(),
-                "note": (
-                    "nav is published end-of-day NAV, not a real-time price; QDII disclosure may lag "
-                    "1-2 trading days; no intraday estimated NAV is provided"
-                ),
-                # Eastmoney retired its per-fund intraday estimate (fundgz); its remaining estimate
-                # page lists every fund at once, so the estimate keys stay but are always unavailable.
-                "estimated_nav": None,
-                "estimated_change_pct": None,
-                "estimated_at": None,
-                "estimate_status": "unavailable",
-            }
-        )
-        return result
-    except Exception as e:
-        return {"error": error_message(e)}
+def cmd_fund_quote(args, *, trend_count: int = 0):
+    return _cmd_fund_quote_impl(args, trend_count=trend_count, fetch_js=fund_pingzhong_js)
 
 
 # --------------- capital_flow ---------------
 
 
-def _capital_flow_efinance(symbol: str) -> list:
-    """Fallback: fetch individual stock capital flow via efinance."""
-    import efinance as ef
+# 资金流口径：主力 = 超大单 + 大单；散户 = 中单 + 小单。
+# 恒等关系：任一交易日 主力净额 + 中单净额 + 小单净额 ≡ 0，所以散户净额恒为主力净额的相反数。
+# 「主力/散户背离」因此不是独立信号，只用于识别对手盘（谁在接筹）；真正有信息量的是
+# ①主力 vs 价格（价跌主力买=吸筹、价涨主力卖=派发）②5 日 vs 20 日主力方向分歧。
+
+_FLOW_COLS = [
+    "main_net_inflow",
+    "main_pct",
+    "super_large_net",
+    "large_net",
+    "medium_net",
+    "small_net",
+    "close",
+    "change_pct",
+]
+
+
+def _flow_numeric(df):
     import pandas as pd
 
-    df = ef.stock.get_today_bill(symbol)
+    for c in _FLOW_COLS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df
+
+
+def _flow_frame(rows):
+    """Normalise capital-flow rows into a numeric DataFrame; keeps columns on empty input."""
+    import pandas as pd
+
+    if isinstance(rows, pd.DataFrame):
+        return _flow_numeric(rows.copy())
+    return _flow_numeric(pd.DataFrame(rows))
+
+
+def _capital_flow_efinance(symbol: str) -> list:
+    """Fallback: fetch daily individual stock capital flow via efinance.
+
+    Uses `get_history_bill` (daily) rather than `get_today_bill` (intraday minutes):
+    the minute series cannot answer 5/10/20 trading-day windows, so `summary` had no
+    usable fallback when eastmoney was unavailable.
+    """
+    import efinance as ef
+
+    code = _cn_code(symbol)
+    bare = code[2:] if code[:2] in ("sh", "sz", "bj") else code
+    df = ef.stock.get_history_bill(bare)
     if df is None or df.empty:
         raise ValueError("efinance capital flow returned empty")
+    df = df.rename(
+        columns={
+            "日期": "date",
+            "主力净流入": "main_net_inflow",
+            "主力净流入占比": "main_pct",
+            "超大单净流入": "super_large_net",
+            "大单净流入": "large_net",
+            "中单净流入": "medium_net",
+            "小单净流入": "small_net",
+            "收盘价": "close",
+            "涨跌幅": "change_pct",
+        }
+    )
+    df = df[[c for c in ["date"] + _FLOW_COLS if c in df.columns]]
+    df = _flow_numeric(df)
+    return [_clean_row(r) for r in df.to_dict("records")]
+
+
+def _capital_flow_divergence(df_all, nets, retail_net_20d=None):
+    """Main-force vs retail counterparty structure and price divergence."""
+    import pandas as pd
+
+    block = {
+        "main_minus_retail_identity": "主力(超大单+大单)+中单+小单 ≡ 0；散户净额恒为主力净额的相反数",
+        "main_vs_retail_note": "不是独立信号，只表示对手盘规模与筹码转移方向",
+    }
+    if 20 in nets:
+        m20 = nets[20]
+        block["main_vs_retail_20d"] = _clean_row(
+            {
+                "main_net_20d": _sanitize(m20),
+                "retail_net_20d": retail_net_20d,
+                "transfer_scale_20d": _sanitize(abs(m20)),
+                "direction": ("主力流出/散户接盘" if m20 < 0 else ("主力流入/散户让筹" if m20 > 0 else "持平")),
+            }
+        )
+    if 5 in nets and 20 in nets:
+        n5, n20 = nets[5], nets[20]
+        if n5 > 0 and n20 > 0:
+            block["short_vs_long"] = "aligned_inflow"
+        elif n5 < 0 and n20 < 0:
+            block["short_vs_long"] = "aligned_outflow"
+        elif n5 > 0 > n20:
+            block["short_vs_long"] = "short_inflow_in_long_outflow"
+        elif n5 < 0 < n20:
+            block["short_vs_long"] = "short_outflow_in_long_inflow"
+        else:
+            block["short_vs_long"] = "flat"
+
+    chg = None
+    if "close" in df_all.columns:
+        # 21 closes give the 20-session change. A gap anywhere voids the window instead of
+        # letting dropna() shift the endpoint and silently report a shorter interval.
+        closes = pd.to_numeric(df_all["close"].tail(21), errors="coerce")
+        if len(closes) == 21 and not closes.isna().any() and closes.iloc[0] > 0:
+            chg = float(closes.iloc[-1] / closes.iloc[0] - 1) * 100
+    elif "change_pct" in df_all.columns:
+        # Daily percentages are not additive: compound the last 20 sessions.
+        pcts = pd.to_numeric(df_all["change_pct"].tail(20), errors="coerce")
+        if len(pcts) == 20 and not pcts.isna().any():
+            growth = float((1.0 + pcts / 100.0).prod())
+            if growth > 0:
+                chg = (growth - 1.0) * 100
+    block["price_chg_20d"] = chg
+    if chg is None or 20 not in nets:
+        block["main_vs_price"] = None
+    elif nets[20] < 0 < chg:
+        block["main_vs_price"] = "价涨主力卖（派发）"
+    elif nets[20] > 0 > chg:
+        block["main_vs_price"] = "价跌主力买（吸筹）"
+    else:
+        block["main_vs_price"] = "同向"
+    return block
+
+
+def _capital_flow_score(df_all, summary):
+    """0-100 fund-flow score from 5/10/20-day main-force net ratios.
+
+    raw    = 0.5*mean(main_pct,5d) + 0.3*mean(main_pct,10d) + 0.2*mean(main_pct,20d)
+    base   = 50 + 5*raw
+    adjust = short/long direction split -5; price up while main sells -5; price down while main buys +5
+    score  = clip(base + adjust, 0, 100)
+
+    All three windows must be complete; partial samples return `insufficient_sample`
+    instead of re-normalising weights over the windows that happen to be present.
+    Heuristic ranking aid, not a validated model.
+    """
+    import pandas as pd
+
+    res = {
+        "fund_flow_score": None,
+        "fund_flow_score_label": "insufficient_sample",
+        "fund_flow_basis": "主力=超大单+大单；散户=中单+小单（东财口径，日度）；评分为启发式排序，不得单独作为买卖依据",
+        "fund_flow_validation": "not_validated",
+    }
+    nets, pcts = {}, {}
+    for days in (5, 10, 20):
+        net = summary[f"main_net_{days}d"]
+        if net is None:
+            continue
+        nets[days] = net
+        tail = df_all.tail(days)
+        if "main_pct" in tail.columns:
+            pct = pd.to_numeric(tail["main_pct"], errors="coerce")
+            if pct.isna().any():
+                continue
+            pcts[days] = float(pct.mean())
+
+    for days in (5, 10, 20):
+        res[f"main_pct_mean_{days}d"] = _sanitize(pcts.get(days))
+
+    res["divergence"] = _capital_flow_divergence(df_all, nets, summary["retail_net_20d"])
+
+    if len(pcts) != 3:
+        res["fund_flow_score_label"] = "insufficient_sample"
+        return res
+
+    raw = 0.5 * pcts[5] + 0.3 * pcts[10] + 0.2 * pcts[20]
+    base = 50 + 5 * raw
+    adjust, reasons = 0, []
+    if nets[5] * nets[20] < 0:
+        adjust -= 5
+        reasons.append("5日与20日主力方向分歧 -5")
+    price_chg = res["divergence"].get("price_chg_20d")
+    if price_chg is not None and nets[20] < 0 < price_chg:
+        adjust -= 5
+        reasons.append("价涨主力卖（派发）-5")
+    elif price_chg is not None and nets[20] > 0 > price_chg:
+        adjust += 5
+        reasons.append("价跌主力买（吸筹）+5")
+
+    score = int(max(0, min(100, round(base + adjust))))
+    res["fund_flow_score"] = score
+    res["fund_flow_score_label"] = (
+        "强势"
+        if score >= 70
+        else "偏强"
+        if score >= 55
+        else "中性"
+        if score >= 45
+        else "偏弱"
+        if score >= 30
+        else "弱势"
+    )
+    res["fund_flow_score_components"] = _clean_row(
+        {
+            "raw": round(raw, 3),
+            "base": round(base, 2),
+            "adjust": adjust,
+            "reasons": reasons,
+            "weights": "0.5*5日 + 0.3*10日 + 0.2*20日（主力净占比均值）",
+        }
+    )
+    return res
+
+
+def _capital_flow_summary(df_all, symbol: str, source: str = "eastmoney"):
+    """Main/retail 5/10/20-day nets + divergence structure + fund-flow score."""
+    import pandas as pd
+
+    if df_all.empty or "main_net_inflow" not in df_all or df_all["main_net_inflow"].isna().all():
+        raise ValueError(f"{source} returned no usable main capital flow")
+    summary = {"symbol": symbol, "flow_source": source}
+    field_map = [
+        ("main_net_inflow", "main_net"),
+        ("super_large_net", "super_large_net"),
+        ("large_net", "large_net"),
+        ("medium_net", "medium_net"),
+        ("small_net", "small_net"),
+    ]
+    for days, label in [(5, "5d"), (10, "10d"), (20, "20d")]:
+        tail = df_all.tail(days)
+        complete = len(tail) >= days
+        for col, key in field_map:
+            # Keys are always emitted (missing column -> null) so callers never need
+            # to branch on frame shape; min_count voids any window containing a NaN.
+            series = tail[col] if col in df_all.columns else pd.Series(dtype="float64")
+            summary[f"{key}_{label}"] = (
+                _sanitize(pd.to_numeric(series, errors="coerce").sum(min_count=days)) if complete else None
+            )
+        medium, small = summary.get(f"medium_net_{label}"), summary.get(f"small_net_{label}")
+        summary[f"retail_net_{label}"] = medium + small if (medium is not None and small is not None) else None
+
+    recent = df_all["main_net_inflow"].tail(5)
+    if len(recent) >= 3 and recent.notna().all():
+        pos_count = (recent > 0).sum()
+        summary["trend"] = "inflow" if pos_count >= 4 else "outflow" if pos_count <= 1 else "mixed"
+
+    summary.update(_capital_flow_score(df_all, summary))
+    # Keep the sign of sub-0.005% moves through both divergence and scoring.
+    divergence = summary["divergence"]
+    if divergence["price_chg_20d"] is not None:
+        divergence["price_chg_20d"] = round(divergence["price_chg_20d"], 2)
+    return summary
+
+
+def _sector_flow_em() -> list:
+    """Eastmoney sector fund-flow ranking via akshare (今日 行业资金流)."""
+
+    fetch = _ak_any("stock_fund_flow_sector_rank_em", "stock_sector_fund_flow_rank")
+    if fetch is None:
+        raise ValueError("akshare eastmoney sector fund flow endpoint unavailable")
+    df = _akshare_retry(fetch)
+    if df is None or df.empty:
+        raise ValueError("eastmoney sector fund flow returned empty")
     col_map = {
-        "日期": "date",
-        "主力净流入": "main_net_inflow",
-        "超大单净流入": "super_large_net",
-        "大单净流入": "large_net",
-        "中单净流入": "medium_net",
-        "小单净流入": "small_net",
+        "名称": "name",
+        "今日涨跌幅": "change_pct",
+        "今日主力净流入-净额": "main_net_inflow",
+        "今日主力净流入-净占比": "main_pct",
+        "今日超大单净流入-净额": "super_large_net",
+        "今日大单净流入-净额": "large_net",
     }
     df = df.rename(columns=col_map)
     keep = [c for c in col_map.values() if c in df.columns]
-    for c in keep:
-        if c != "date":
+    return [_clean_row(r) for r in df[keep].head(20).to_dict("records")]
+
+
+def _sector_flow_industry() -> list:
+    """Industry fund flow (即时) as the eastmoney fallback.
+
+    Backed by akshare's industry fund-flow endpoint: `stock_fund_flow_industry`
+    (sina) on older releases, renamed to `stock_fund_flow_industry_ths`
+    (同花顺) from ~1.20.54. Both return identical columns (行业/行业-涨跌幅/净额).
+
+    The 净额 here is the TOTAL net inflow (流入资金-流出资金, in 亿元), not
+    eastmoney's 主力净流入 (main-force only, in 元). To avoid presenting a
+    semantically different number under the same key, these rows use a distinct
+    `net_inflow` key (converted to 元) and leave `main_net_inflow` /
+    `main_pct` / `super_large_net` / `large_net` absent rather than fabricated."""
+    import akshare as ak
+    import pandas as pd
+
+    fetch = getattr(ak, "stock_fund_flow_industry", None) or getattr(ak, "stock_fund_flow_industry_ths", None)
+    if fetch is None:
+        raise ValueError("akshare industry fund flow endpoint unavailable")
+    df = _akshare_retry(fetch, symbol="即时")
+    if df is None or df.empty:
+        raise ValueError("industry fund flow returned empty")
+    col_map = {
+        "行业": "name",
+        "行业-涨跌幅": "change_pct",
+        "净额": "net_inflow",
+    }
+    df = df.rename(columns=col_map)
+    keep = [c for c in col_map.values() if c in df.columns]
+    df = df[keep]
+    for c in ("change_pct", "net_inflow"):
+        if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df[keep].tail(10)
-    return [_clean_row(r) for r in df.to_dict("records")]
+    if "net_inflow" in df.columns:
+        df["net_inflow"] = df["net_inflow"] * 1e8  # 亿元 -> 元, matching eastmoney's unit
+        df = df.sort_values("net_inflow", ascending=False)
+    return [_clean_row(r) for r in df.head(20).to_dict("records")]
 
 
 def cmd_capital_flow(args):
     mode = getattr(args, "mode", "detail")
 
     if mode == "sector_flow":
+        sources = [
+            _sourced("eastmoney", _sector_flow_em),
+            _sourced("industry_flow", _sector_flow_industry),
+        ]
         try:
-            df = _akshare_retry(_ak_any("stock_fund_flow_sector_rank_em", "stock_sector_fund_flow_rank"))
-            if df is None or df.empty:
-                return {"error": "Sector fund flow data unavailable"}
-            col_map = {
-                "名称": "name",
-                "今日涨跌幅": "change_pct",
-                "今日主力净流入-净额": "main_net_inflow",
-                "今日主力净流入-净占比": "main_pct",
-                "今日超大单净流入-净额": "super_large_net",
-                "今日大单净流入-净额": "large_net",
-            }
-            df = df.rename(columns=col_map)
-            keep = [c for c in col_map.values() if c in df.columns]
-            return [_clean_row(r) for r in df[keep].head(20).to_dict("records")]
+            return _failover(sources, label="sector_flow")
         except Exception as e:
             return {"error": error_message(e)}
 
@@ -1592,35 +1821,24 @@ def cmd_capital_flow(args):
             "大单净流入-净额": "large_net",
             "中单净流入-净额": "medium_net",
             "小单净流入-净额": "small_net",
+            "收盘价": "close",
+            "涨跌幅": "change_pct",
         }
         df = df.rename(columns=col_map)
         keep = [c for c in col_map.values() if c in df.columns]
 
         if mode == "summary":
-            import pandas as pd
-
-            df_all = df[keep].copy()
-            for c in ["main_net_inflow", "super_large_net", "large_net", "medium_net", "small_net"]:
-                if c in df_all.columns:
-                    df_all[c] = pd.to_numeric(df_all[c], errors="coerce")
-            summary = {"symbol": args.symbol}
-            for days, label in [(5, "5d"), (10, "10d"), (20, "20d")]:
-                tail = df_all.tail(days)
-                summary[f"main_net_{label}"] = _sanitize(tail.get("main_net_inflow", pd.Series()).sum(min_count=days))
-                summary[f"super_large_net_{label}"] = _sanitize(
-                    tail.get("super_large_net", pd.Series()).sum(min_count=days)
-                )
-            recent = df_all["main_net_inflow"].tail(5) if "main_net_inflow" in df_all.columns else pd.Series()
-            if len(recent) >= 3:
-                pos_count = (recent > 0).sum()
-                summary["trend"] = "inflow" if pos_count >= 4 else "outflow" if pos_count <= 1 else "mixed"
-            return _clean_row(summary)
+            df_all = _flow_frame(df[keep])
+            return _clean_row(_capital_flow_summary(df_all, args.symbol, source="eastmoney"))
 
         df = df[keep].tail(10)
         return [_clean_row(r) for r in df.to_dict("records")]
     except Exception:
         try:
-            return _capital_flow_efinance(args.symbol)
+            rows = _capital_flow_efinance(args.symbol)
+            if mode == "summary":
+                return _clean_row(_capital_flow_summary(_flow_frame(rows), args.symbol, source="efinance"))
+            return rows[-10:] if len(rows) > 10 else rows
         except Exception as e2:
             return {"error": error_message(e2)}
 
@@ -2142,19 +2360,34 @@ def _snapshot_xuangu(filters: dict):
 def _snapshot_tencent(filters: dict):
     """Non-eastmoney A-share leg (issue #25): Tencent's board rank sorted by market cap."""
     floor = filters.get("market_cap_min") or 0
-    rows, total = [], None
-    while len(rows) < _SNAPSHOT_MAX_ROWS:
+    rows, total, offset = [], None, 0
+    highest_total = 0
+    while offset < _SNAPSHOT_MAX_ROWS:
+        count = min(200, _SNAPSHOT_MAX_ROWS - offset)
         params = {"_appver": "11.17.0", "board_code": "aStock", "sort_type": "marketValue", "direct": "down"}
         body = _get_json(
             "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList",
-            {**params, "offset": len(rows), "count": 200},
+            {**params, "offset": offset, "count": count},
         )
-        data = body.get("data") or {}
-        total, ranked = data.get("total"), data.get("rank_list") or []
+        data = body.get("data")
+        if body.get("code") not in (None, 0, "0") or not isinstance(data, dict):
+            raise ValueError("Tencent rank page unavailable")
+        ranked = data.get("rank_list")
+        if not isinstance(ranked, list):
+            raise ValueError("invalid Tencent rank page")
+        page_total = data.get("total")
+        if page_total is not None:
+            total = page_total
+            reported = _parse_float(total)
+            if reported is not None and math.isfinite(reported):
+                highest_total = max(highest_total, reported)
+        ranked = ranked[:count]
         for item in ranked:
             cap = _parse_float(item.get("zsz"))  # 亿元
-            if cap is None or cap * 1e8 < floor:
-                return total, rows
+            if cap is None or not math.isfinite(cap):
+                continue
+            if cap * 1e8 < floor:
+                return total, rows, "Tencent", False
             turnover = _parse_float(item.get("turnover"))  # 万元
             row = {
                 "symbol": str(item.get("code", ""))[2:],
@@ -2171,11 +2404,15 @@ def _snapshot_tencent(filters: dict):
                 "volume_ratio": _parse_float(item.get("lb")),
             }
             rows.append(_clean_row(row))
-        if len(ranked) < 200:
+        offset += len(ranked)
+        if len(ranked) < count:
+            # A short final page is complete only if it does not contradict a reported total.
+            if offset < highest_total:
+                raise ValueError("Tencent rank page ended before the reported total")
             break
-    if not rows and not total:
-        raise ValueError("tencent rank returned empty data")
-    return total, rows
+    if not rows:
+        raise ValueError("Tencent rank returned no usable market caps")
+    return total, rows, "Tencent", offset >= _SNAPSHOT_MAX_ROWS
 
 
 # HK/US keep their historical column set: adding turnover_rate/volume_ratio (or US pb) would
@@ -2367,11 +2604,11 @@ def cmd_market_snapshot(args):
         else:
             return {"error": f"Unknown market: {market}"}
         with socket_timeout(25):
-            total, rows, *source = _failover(legs, label=f"snapshot_{market.lower()}")
+            total, rows, *metadata = _failover(legs, label=f"snapshot_{market.lower()}")
         result = {"market": market, "total_stocks": total, "rows": rows[:_SNAPSHOT_MAX_ROWS]}
-        if source:
-            result["source"] = source[0]
-        if len(rows) >= _SNAPSHOT_MAX_ROWS:
+        if metadata:
+            result["source"] = metadata[0]
+        if len(rows) >= _SNAPSHOT_MAX_ROWS or (len(metadata) > 1 and metadata[1]):
             result["truncated"] = True
         return result
     except Exception as e:
@@ -2437,10 +2674,13 @@ _EM_INDEX_FIELDS = (
 def _cn_indices_eastmoney() -> dict:
     secids = {f"{1 if code[:2] == 'sh' else 0}.{code[2:]}": code for code, _ in _CN_INDICES}
     quotes = {}
-    for row in _em_ulist(list(secids), "f2,f3,f4,f5,f6,f12,f13,f14,f15,f16,f17,f18"):
+    for row in _em_ulist(list(secids), "f2,f3,f4,f5,f6,f12,f13,f14,f15,f16,f17,f18,f124"):
         code = secids.get(f"{row.get('f13')}.{row.get('f12')}")
         if code and _parse_float(row.get("f2")) is not None:
-            quotes[code] = {"name": row.get("f14")} | {key: _parse_float(row.get(col)) for key, col in _EM_INDEX_FIELDS}
+            quotes[code] = {
+                "name": row.get("f14"),
+                "data_as_of": _unix_quote_time(_parse_float(row.get("f124"))),
+            } | {key: _parse_float(row.get(col)) for key, col in _EM_INDEX_FIELDS}
     return quotes
 
 
@@ -2450,7 +2690,19 @@ def _cn_indices_tencent() -> dict:
     for code, fields in _tencent_batch_fields([code for code, _ in _CN_INDICES]).items():
         if _parse_float(fields[3]):
             row = _tencent_payload_row(fields, code)
-            keys = ("name", "price", "change", "change_pct", "volume", "turnover", "high", "low", "open", "prev_close")
+            keys = (
+                "name",
+                "price",
+                "change",
+                "change_pct",
+                "volume",
+                "turnover",
+                "high",
+                "low",
+                "open",
+                "prev_close",
+                "data_as_of",
+            )
             quotes[code] = {key: row[key] for key in keys}
     return quotes
 
@@ -3419,6 +3671,8 @@ def _median_change(market: str, total: int, up: int, flat: int, counted: int):
     k = (counted + 1) // 2
     if up < k <= up + flat:
         return 0.0
+    if not total:
+        return None
     return _clist_change_at(market, k if k <= up else k + total - counted)
 
 
@@ -3427,7 +3681,16 @@ _EM_LIMIT_POOL = {"ut": "7eea3edcaed734bea9cbfc24409ed989", "dpt": "wz.ztzt"}
 
 def _limit_samples(endpoint: str, sort: str, trade_date: str) -> list:
     params = {**_EM_LIMIT_POOL, "Pageindex": 0, "pagesize": 5, "sort": sort, "date": trade_date}
-    pool = (_get_json(f"https://push2ex.eastmoney.com/{endpoint}", params).get("data") or {}).get("pool") or []
+    body = _get_json(f"https://push2ex.eastmoney.com/{endpoint}", params)
+    data = _eastmoney_data(body, "limit samples")
+    if "data" not in body:
+        raise ValueError("Eastmoney limit samples unavailable")
+    pool = [] if data is None else data.get("pool")
+    reported_total = _parse_float(data.get("tc")) if data is not None else None
+    if pool is None and reported_total == 0:
+        pool = []
+    if not isinstance(pool, list) or (not pool and reported_total is not None and reported_total > 0):
+        raise ValueError("invalid Eastmoney limit samples")
     return [
         {
             "symbol": p.get("c"),
@@ -3438,71 +3701,78 @@ def _limit_samples(endpoint: str, sort: str, trade_date: str) -> list:
     ]
 
 
-def _a_turnover_tencent() -> float | None:
-    """A-share turnover fallback when push2's ulist host is unavailable.
-
-    Shanghai Composite and Shenzhen Composite turnover cover the whole A-share
-    market; Beijing 50 is included when available. A partial sum is better than
-    losing the breadth card, but all legs failing stays None.
-    """
-    total = 0.0
-    found = False
-    for symbol in ("sh000001", "sz399106", "bj899050"):
-        try:
-            value = _quote_tencent(symbol).get("turnover")
-        except Exception:
-            continue
-        if value is not None:
-            total += float(value)
-            found = True
-    return total if found else None
+def _breadth_trade_date(value) -> str | None:
+    # Eastmoney returns YYYYMMDD; LeGu embeds YYYY-MM-DD in display text.
+    dates = re.findall(r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{8})(?!\d)", str(value))
+    if len(dates) != 1:
+        return None
+    day = dates[0]
+    if len(day) == 8:
+        day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    try:
+        return date.fromisoformat(day).isoformat()
+    except ValueError:
+        return None
 
 
 def _market_stats_a() -> dict:
-    """A-share breadth from eastmoney's 涨跌分布 (buckets ±11 are limit moves) — no per-stock rows.
-
-    The breadth endpoint and the push2 ranking/ulist hosts fail independently.
-    Keep the breadth card usable when push2 is blocked: turnover falls back to
-    Tencent index totals, while optional movers/median/samples degrade to
-    empty/null instead of failing the whole dashboard request.
-    """
+    """A-share breadth from eastmoney's 涨跌分布 (buckets ±11 are limit moves) — no per-stock rows."""
     from concurrent.futures import ThreadPoolExecutor
 
-    def _safe(call, default):
-        try:
-            return call()
-        except Exception:
-            return default
+    warnings = []
 
+    def optional(future, field, default):
+        try:
+            value = future.result() if future is not None else None
+            if value is not None:
+                return value
+        except Exception:
+            pass
+        warnings.append(f"{field} unavailable")
+        return default
+
+    turnover_secids = ["1.000001", "0.399001", "0.899050"]
     with ThreadPoolExecutor(max_workers=4) as pool:
         fenbu_f = pool.submit(_get_json, "https://push2ex.eastmoney.com/getTopicZDFenBu", _EM_LIMIT_POOL)
-        index_f = pool.submit(_em_ulist, ["1.000001", "0.399001", "0.899050"], "f6")
+        index_f = pool.submit(_em_ulist, turnover_secids, "f6")
         gainers_f = pool.submit(_movers, "A", True)
         losers_f = pool.submit(_movers, "A", False)
-        body = fenbu_f.result().get("data") or {}
+        body = _eastmoney_data(fenbu_f.result(), "breadth distribution") or {}
         buckets = {int(k): int(v) for item in body.get("fenbu") or [] for k, v in item.items()}
         if not buckets:
             raise ValueError("eastmoney breadth distribution unavailable")
-        index_rows = _safe(index_f.result, [])
-        total, gainers = _safe(gainers_f.result, (0, []))
-        _, losers = _safe(losers_f.result, (0, []))
+        index_rows = optional(index_f, "total_turnover", None)
+        gainers_total, gainers = optional(gainers_f, "top5_gainers", (0, []))
+        losers_total, losers = optional(losers_f, "top5_losers", (0, []))
+        total = gainers_total or losers_total
 
     up = sum(v for k, v in buckets.items() if k > 0)
-    down = sum(v for k, v in buckets.items() if v and k < 0)
+    down = sum(v for k, v in buckets.items() if k < 0)
     flat = buckets.get(0, 0)
-    trade_date = str(body.get("qdate") or "")
-    turnovers = [_parse_float(r.get("f6")) for r in index_rows]
-    total_turnover = round(sum(turnovers), 0) if turnovers and None not in turnovers else _a_turnover_tencent()
+    trade_date = _breadth_trade_date(body.get("qdate"))
+    turnovers = (
+        [_parse_float(r.get("f6")) if isinstance(r, dict) else None for r in index_rows]
+        if isinstance(index_rows, list)
+        else []
+    )
+    complete_turnover = len(turnovers) == len(turnover_secids) and all(
+        value is not None and math.isfinite(value) for value in turnovers
+    )
+    if index_rows is not None and not complete_turnover:
+        warnings.append("total_turnover unavailable")
 
-    median = None
     with ThreadPoolExecutor(max_workers=3) as pool:
-        median_f = pool.submit(_median_change, "A", total, up, flat, up + down + flat) if total else None
-        zt_f = pool.submit(_limit_samples, "getTopicZTPool", "fbt:asc", trade_date)
-        dt_f = pool.submit(_limit_samples, "getTopicDTPool", "fund:asc", trade_date)
-        if median_f is not None:
-            median = _safe(median_f.result, None)
-        limit_up_samples = _safe(zt_f.result, [])
-        limit_down_samples = _safe(dt_f.result, [])
+        median_f = pool.submit(_median_change, "A", total, up, flat, up + down + flat)
+        zt_samples, dt_samples = [], []
+        if trade_date:
+            pool_date = trade_date.replace("-", "")
+            zt_f = pool.submit(_limit_samples, "getTopicZTPool", "fbt:asc", pool_date)
+            dt_f = pool.submit(_limit_samples, "getTopicDTPool", "fund:asc", pool_date)
+            zt_samples = optional(zt_f, "limit_up_samples", [])
+            dt_samples = optional(dt_f, "limit_down_samples", [])
+        else:
+            warnings.append("limit_up_samples and limit_down_samples unavailable: unknown trade date")
+        median_change = optional(median_f, "median_change_pct", None)
 
     return {
         "total_stocks": up + down + flat,
@@ -3511,12 +3781,56 @@ def _market_stats_a() -> dict:
         "flat_count": flat,
         "limit_up_count": buckets.get(11, 0),
         "limit_down_count": buckets.get(-11, 0),
-        "median_change_pct": median,
-        "total_turnover": total_turnover,
+        "median_change_pct": median_change,
+        "total_turnover": round(sum(turnovers), 0) if complete_turnover else None,
         "top5_gainers": gainers,
         "top5_losers": losers,
-        "limit_up_samples": limit_up_samples,
-        "limit_down_samples": limit_down_samples,
+        "limit_up_samples": zt_samples,
+        "limit_down_samples": dt_samples,
+        "source": "eastmoney",
+        "trade_date": trade_date,
+        **({"warnings": warnings} if warnings else {}),
+    }
+
+
+def _market_stats_a_legu() -> dict:
+    """Legu (乐咕) A-share breadth as the eastmoney fallback (issue #115).
+
+    Provides up/down/flat and limit-up/down counts only; median, turnover and
+    per-stock mover/limit samples are eastmoney-only and stay null here."""
+    import akshare as ak
+
+    df = _akshare_retry(ak.stock_market_activity_legu)
+    if df is None or df.empty:
+        raise ValueError("legu market activity returned empty")
+    activity = {str(r["item"]).strip(): r["value"] for _, r in df.iterrows()}
+
+    def count(key):
+        v = _parse_float(activity.get(key))
+        return int(v) if v is not None else 0
+
+    up, down, flat = count("上涨"), count("下跌"), count("平盘")
+    if up + down + flat <= 0:
+        raise ValueError("legu market activity has no breadth counts")
+    return {
+        "total_stocks": up + down + flat,
+        "up_count": up,
+        "down_count": down,
+        "flat_count": flat,
+        "limit_up_count": count("涨停"),
+        "limit_down_count": count("跌停"),
+        "median_change_pct": None,
+        "total_turnover": None,
+        "top5_gainers": [],
+        "top5_losers": [],
+        "limit_up_samples": [],
+        "limit_down_samples": [],
+        "source": "legu",
+        "trade_date": _breadth_trade_date(activity.get("统计日期")),
+        "warnings": [
+            "LeGu breadth does not provide: median_change_pct, total_turnover, top5_gainers, top5_losers, "
+            "limit_up_samples, limit_down_samples"
+        ],
     }
 
 
@@ -3625,8 +3939,13 @@ def cmd_market_stats(args):
                     [("eastmoney", lambda: _market_stats_clist("HK")), ("tradingview", _market_stats_tradingview_hk)],
                     label="market_stats_hk",
                 )
+            elif market == "A":
+                stats = _failover(
+                    [("eastmoney", _market_stats_a), ("legu", _market_stats_a_legu)],
+                    label="market_stats_a",
+                )
             else:
-                stats = _market_stats_a() if market == "A" else _market_stats_clist(market)
+                stats = _market_stats_clist(market)
         # The mean needs every stock's change; the key stays for the JSON contract.
         return _clean_row({"avg_change_pct": None, **stats})
     except Exception as e:
@@ -4145,96 +4464,104 @@ def output(data):
     print(json.dumps(data, ensure_ascii=False, default=str))
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Stock data fetcher")
+def _build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Stock data fetcher", exit_on_error=exit_on_error)
     sub = parser.add_subparsers(dest="command")
 
-    p_kline = sub.add_parser("kline")
+    def add_sub(name: str):
+        return sub.add_parser(name, exit_on_error=exit_on_error)
+
+    p_kline = add_sub("kline")
     p_kline.add_argument("symbol")
     p_kline.add_argument("--period", default="daily", choices=["daily", "weekly", "monthly"])
     p_kline.add_argument("--count", type=int, default=60)
 
-    p_quote = sub.add_parser("quote")
+    p_quote = add_sub("quote")
     p_quote.add_argument("symbol")
 
-    p_quotes = sub.add_parser("quotes")
+    p_quotes = add_sub("quotes")
     p_quotes.add_argument("symbols", help=f"comma-separated, at most {QUOTES_MAX}")
+    p_quotes.add_argument("--watchlist", action="store_true", help="use watchlist quotes with fund NAV fallback")
 
-    p_klines = sub.add_parser("klines")
+    p_klines = add_sub("klines")
     p_klines.add_argument("symbols", help=f"comma-separated, at most {QUOTES_MAX}; daily bars")
     p_klines.add_argument("--count", type=int, default=30)
 
-    p_fund_quote = sub.add_parser("fund_quote")
+    p_fund_quote = add_sub("fund_quote")
     p_fund_quote.add_argument("symbol")
 
-    p_cf = sub.add_parser("capital_flow")
+    p_cf = add_sub("capital_flow")
     p_cf.add_argument("symbol", nargs="?", default="")
     p_cf.add_argument("--mode", default="detail", choices=["detail", "summary", "sector_flow"])
 
-    p_news = sub.add_parser("news")
+    p_news = add_sub("news")
     p_news.add_argument("symbol")
     p_news.add_argument("--days", type=int, default=3)
 
-    p_fin = sub.add_parser("financials")
+    p_fin = add_sub("financials")
     p_fin.add_argument("symbol")
     p_fin.add_argument("--periods", type=int, default=1)
     p_fin.add_argument("--annual", action="store_true", help="Select annual reports; periods=10 requests ten years")
     p_fin.add_argument("--include-dcf-inputs", action="store_true", help="Add annual A/HK/US DCF input fields")
 
-    p_snap = sub.add_parser("market_snapshot")
+    p_snap = add_sub("market_snapshot")
     p_snap.add_argument("--market", default="A", choices=["A", "HK", "US"])
     p_snap.add_argument("--filters", default="{}", help="JSON screener filters; market_cap_min bounds the scan")
 
-    p_idx = sub.add_parser("market_indices")
+    p_idx = add_sub("market_indices")
     p_idx.add_argument("--region", default="cn", choices=["cn", "hk", "us", "jp", "kr", "tw"])
 
-    p_sec = sub.add_parser("sector_rankings")
+    p_sec = add_sub("sector_rankings")
     p_sec.add_argument("--top", type=int, default=10)
     p_sec.add_argument("--direction", default="top", choices=["top", "bottom", "both"])
     p_sec.add_argument("--board-type", default="industry", choices=["industry", "concept"])
     p_sec.add_argument("--market", default="A", choices=["A", "HK", "US"])
 
-    p_cons = sub.add_parser("sector_constituents")
+    p_cons = add_sub("sector_constituents")
     p_cons.add_argument("sector")
     p_cons.add_argument("--board-type", default="auto", choices=["industry", "concept", "auto"])
 
-    p_rss = sub.add_parser("resolve_stock_sectors")
+    p_rss = add_sub("resolve_stock_sectors")
     p_rss.add_argument("symbol")
 
-    p_info = sub.add_parser("stock_info")
+    p_info = add_sub("stock_info")
     p_info.add_argument("symbol")
 
-    p_chip = sub.add_parser("chip_distribution")
+    p_chip = add_sub("chip_distribution")
     p_chip.add_argument("symbol")
 
-    p_stats = sub.add_parser("market_stats")
+    p_stats = add_sub("market_stats")
     p_stats.add_argument("--market", default="A", choices=["A", "HK", "US"])
 
-    p_fund = sub.add_parser("fundamental_context")
+    p_fund = add_sub("fundamental_context")
     p_fund.add_argument("symbol")
     p_fund.add_argument(
         "--sections", default=None, help="Optional comma-separated sections: valuation,profitability,growth,dividends"
     )
 
-    p_zt = sub.add_parser("limit_up_pool")
+    p_zt = add_sub("limit_up_pool")
     p_zt.add_argument("--date", default=None, help="Trading date in YYYYMMDD format (default: today)")
 
-    p_lhb = sub.add_parser("dragon_tiger")
+    p_lhb = add_sub("dragon_tiger")
     p_lhb.add_argument("--date", default=None, help="Trading date in YYYY-MM-DD format (default: today)")
     p_lhb.add_argument("--symbol", default=None, help="Filter to a single stock code")
     p_lhb.add_argument("--top", type=int, default=20)
 
-    p_hot = sub.add_parser("hot_stocks")
+    p_hot = add_sub("hot_stocks")
     p_hot.add_argument("--top", type=int, default=20)
 
-    p_margin = sub.add_parser("margin_trading")
+    p_margin = add_sub("margin_trading")
     p_margin.add_argument("symbol")
     p_margin.add_argument("--days", type=int, default=10)
     p_margin.add_argument("--include-ratio", action="store_true", help="Add same-day margin buys / CNY turnover")
 
-    p_nb = sub.add_parser("northbound_flow")
+    p_nb = add_sub("northbound_flow")
     p_nb.add_argument("--days", type=int, default=10)
+    return parser
 
+
+def main():
+    parser = _build_parser()
     args = parser.parse_args()
     if not args.command:
         parser.print_help()

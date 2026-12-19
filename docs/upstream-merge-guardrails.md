@@ -69,6 +69,7 @@ If this file and an upstream README/AGENTS/doc disagree, this file and the
 | upstream #108 | Accepted core features: HK/US risk and sectors, macro anchors (new inline `get_macro_anchors`; tool count 76), portfolio/DCA backtest, signal/risk/SEC fixes. The dsh dashboard search API was kept; its upstream UI/layout changes were skipped to preserve our A-only/120-day dashboard. MCP/host adapter changes and TIAA fund helpers were not taken. |
 | upstream #111 | Accepted: new inline `analyze_intraday_t0` (tool count 77) and its `intraday-support-t0` skill (22 total), opt-in `liquidity_a`/`liquidity_hk` groups on `get_macro_anchors`, report `macro_liquidity` schema/templates, and the shared `JsonArgumentParser`/`socket_timeout` refactor. Host adapters, `tool_schemas.json`, `tool-calls.mjs` and upstream dashboard/UI changes were not taken. |
 | upstream #112 | Accepted: thread-local pooled HTTP (`http_get`/`http_post` with keep-alive and no response-cookie persistence), batched quotes/calendar, parallel hot-path I/O, dashboard static-asset ETag/304 and watchlist stat caching, per-region quote batches. Skipped: reintroduced Brave/Bocha/SerpAPI clients, old adanos `/sentiment/*` Bearer routes, upstream AGENTS/perf-skill guidance, and `sparkCache` UI caching that the fork does not have. |
+| upstream #116–#127 | Accepted: sina/legu fallbacks for sector_flow and A-share market_stats, hardened market data/backtests, main/retail capital-flow split + score, DSH 0.3 `AgentToolRegistry` discovery (with legacy `when`), Python `tool_dispatch.json`/worker pooling and module splits. Skipped: reintroduced baostock/TIAA, upstream multi-host files/CI, removed search providers, and upstream web dashboard/module UI (fork dashboard kept; upstream web helper modules remain unused). |
 
 The inventory below describes the **current** state; the chronology is for
 understanding why a later upstream change may conflict.
@@ -104,7 +105,7 @@ Rules for these commits:
   a synthetic merge or use it to justify restoring skipped code.
 
 A future upstream merge should use the latest upstream tip already recorded in
-this history (`c392714` as of 2026-12-06, or newer once merged) as the merge
+this history (`99cf721` as of 2026-12-19, or newer once merged) as the merge
 base. It must still resolve conflicts by the rules below; the synthetic merges
 only remove the misleading "behind N" state and the need to revisit the same
 skipped commits.
@@ -129,7 +130,7 @@ skipped commits.
 | Inline tool definitions | `dsh/index.ts` has 77 inline tool blocks with `script`/`argv`, output renderers and `keywords`; no shared schema lookup | New upstream tools must be ported manually into inline blocks. Never replace `dsh/index.ts` with upstream's schema-driven adapter. |
 | Inline keyword metadata | Each tool has `keywords`; discovery derives the alias index from them | Preserve keywords when porting a tool; update `docs/tool-keywords.md` via the export script. |
 | Eager core tools | `dsh/discovery.ts` `CORE_TOOLS`: `get_quote`, `get_kline`, `get_market_indices`, `get_market_stats`, `get_market_review`, `get_sector_rankings`, `get_limit_up_pool`, `get_macro_anchors`, `detect_market_regime`, `get_capital_flow`, `get_technical_analysis`, `get_news` stay visible without search | Do not merge upstream's discovery wholesale; keep core-eager behavior. |
-| DSH 0.3 discovery API | `dsh/discovery.ts` uses `AgentToolRegistry` + `ctx.tools.include` + `agent/created`/`agent/pre-step` sync; `dsh/package.json` declares `engines.dsh: ^0.3.0-rc.2`; root dev deps are 0.3.0-rc.2 | Keep; do not restore `register(tool,{when})`, `ToolRegistrationOptions`, `ctx.tools.resolve()`, `schemas()`, or downgrade the DSH requirement. |
+| DSH discovery API | `dsh/discovery.ts` supports 0.3 `AgentToolRegistry` (with `ctx.tools.include`/refresh) and the upstream 0.2.2 `when` fallback; root dev deps are 0.3.0-rc.2 | Keep both paths; do not restore removed `ToolRegistrationOptions`/`ctx.tools.resolve()`/`schemas()` hooks or narrow the upstream peer ranges. |
 | Chinese-normalized discovery | `stock_tool_search` normalizes Chinese functional terms, keeps finance abbreviations/codes, uses weighted terms, bigrams and an alias table | Preserve. Upstream's simpler scoring/description must not overwrite it. |
 | Tool count is coupled | `dsh/index.ts` (77) + `tests/fixtures/dsh-tool-names.json` (77) + `tests/test_dsh_discovery.ts` (77) + `scripts/export-tool-keywords.mjs` hardcoded 77 + README/AGENTS/dsh README counts | When upstream adds/removes a tool, update **all** of these in the same change. |
 | Tool names without host manifest | `tests/fixtures/dsh-tool-names.json` replaces upstream's use of `openclaw/openclaw.plugin.json` | Keep the fixture; do not restore manifest reads in dsh tests. |
@@ -156,10 +157,10 @@ skipped commits.
 | Credential file loader | `tools/_credentials.py`; loaded by `utf8_stdio()` in every CLI; `KEY=VALUE`, comments, quotes, real env wins; never log values | Preserve loader and startup call. Do not replace with host-specific credential code. |
 | Unified state paths | `tools/_cache.py`, `watchlist.py`, `signal_tracker.py`, `market_review.py` use `_paths.data_dir()` | Preserve `$DSH_HOME` resolution and env overrides. |
 | Source profiles | `tools/sources.py`: `DATA_SOURCE_PROFILE=lean` default, `full` for upstream chains; `_yf_failover` applies profile; tests default to `full` | Preserve `LEAN`, `LABEL_CAPABILITIES`, `select`/`select_for_label` and the `_yf_failover` hook. Do not flatten chains. |
-| Pooled HTTP | `tools/_subproc.py`: `http_get`/`http_post` use a thread-local keep-alive `requests.Session` with response cookies disabled; most tools call these instead of `requests.*` | Keep the helpers and their monkeypatch fallback; do not replace with per-call `requests.get/post`. |
+| Python tool dispatch | Upstream #127 adds `tools/tool_dispatch.json`, `_inproc.py`, `_worker.py`, `_stock_codes.py`, `_risk_form4.py`; large tools call the in-process worker/dispatch path | Keep these upstream modules and dispatch data; merge fork policy (paths/credentials/source profiles) into them rather than reverting to per-tool ad-hoc dispatch. |
 | Provider policy | Removed: baostock, TIAA/youzhiyouxing, Brave/Bocha/SerpAPI search clients. Kept key-gated: adanos, Xueqiu, tushare, longbridge, finnhub, alphavantage, lixinger; baidu hot-stock backstop; efinance fund-flow backstop | Do not re-add removed providers while merging. Adanos stays key-gated; Xueqiu uses `XUEQIU_TOKEN`. |
 | akshare compatibility | `_ak_any` in `stock_data.py`, `index_hist_csindex`/`index_value_csindex` in `value_data.py`, renamed calendar/spot APIs; `tests/conftest.py` aliases old CSI names for Python 3.10; `tests/test_akshare_api_compat.py` guards | Keep shims and compat test. Upstream may use a single name; resolve both names. |
-| A-share market-stats degradation | `_market_stats_a` keeps breadth when push2 `ulist`/`clist` is blocked: turnover falls back to Tencent index totals (`sh000001`, `sz399106`, `bj899050`); movers/median/samples degrade to empty/null instead of failing the dashboard card | Preserve the partial-success behavior. Do not make an optional push2 enhancement fail the whole `market_stats` request. |
+| A-share market-stats degradation | Upstream #116 `_market_stats_a` keeps breadth with per-field warnings when push2 turnover/movers fail, and falls back to legu when eastmoney breadth is unavailable. The fork's old Tencent turnover fallback was dropped in favor of upstream. | Keep the upstream partial-success/warnings behavior; do not reintroduce `_a_turnover_tencent`. |
 | Removed legacy K-line fallback | `tools/stock_data.py` chain is akshare → tushare → efinance → tencent (no baostock); `tools/requirements.txt` has no baostock | Keep baostock out. The old canary/fast-snapshot workarounds were superseded by upstream #91; do not restore them. |
 | Contract fixtures | `tests/fixtures/contracts/` + `tests/test_output_contracts.py` assert normalized CLI shapes offline | Preserve fixtures/test; update deliberately only when a contract intentionally changes. |
 | Search/sentiment | `tools/search_intel.py`: Tavily + SearXNG; adanos X-API-Key endpoints; Xueqiu token-gated | Preserve provider set/routes; don't restore removed search clients. |
@@ -262,6 +263,11 @@ reintroduce them just because an old branch/commit mentions them:
   caching and per-region quote batches. Do not restore the Brave/Bocha/SerpAPI
   clients or the old adanos `/sentiment/*` Bearer routes it reintroduced; do
   not assume upstream `sparkCache`/section caching exists in this fork.
+- **Upstream #116–#127 (data, capital flow, dispatch, DSH 0.3)**: take the
+  upstream market-data fallbacks/warnings, capital-flow split/score, Python
+  dispatch/worker modules and DSH `AgentToolRegistry` lifecycle. Keep the fork
+  removals of baostock/TIAA and its inline/keyword discovery with 12 eager core
+  tools; keep the fork dashboard and ignore upstream web module refactors.
 
 ## 4. Upstream merge procedure
 

@@ -19,8 +19,9 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _subproc import command_timeout, run_tool, utf8_stdio
-from market_review import calc_temperature
+from _inproc import run_tool_fast as run_tool
+from _subproc import command_timeout, utf8_stdio
+from market_review import market_temperature
 
 DEFAULT_FILTERS = {
     "pe_min": 0,
@@ -179,17 +180,17 @@ def compute_sentiment(market: str) -> dict:
         if not isinstance(stats, dict) or "error" in stats:
             stats = None
         indices = _fetch_json(["market_indices", "--region", region])
-        if not isinstance(indices, list) or not indices:
-            return fallback
-        temp = calc_temperature(stats, indices)
+        temp, warnings = market_temperature(market, stats, indices)
+        details = {"warnings": warnings} if warnings else {}
         score = temp.get("score")
-        if not isinstance(score, (int, float)):
-            return fallback
+        if not isinstance(score, (int, float)) or (market != "A" and (not isinstance(indices, list) or not indices)):
+            return {**fallback, **details}
         return {
             "score": score,
             "level": temp.get("level", "unknown"),
             "signal": temp.get("signal"),
             "multiplier": sentiment_multiplier(float(score)),
+            **details,
         }
     except Exception:
         return fallback
@@ -467,10 +468,6 @@ def screen(market: str, top: int, config: dict | None, l2: bool = False) -> dict
     )
     if dividend_requested and market not in ("A", "HK"):
         return {"error": "dividend screening currently covers A/HK only", "market": market}
-    # Sentiment is an independent market_stats call; overlap it with the snapshot fetch.
-    pool = ThreadPoolExecutor(max_workers=1)
-    sentiment_future = pool.submit(compute_sentiment, market)
-    pool.shutdown(wait=False)
     snapshot = fetch_snapshot(market, filters)
     if isinstance(snapshot, dict) and "error" in snapshot:
         return {**snapshot, "market": market}
@@ -478,7 +475,9 @@ def screen(market: str, top: int, config: dict | None, l2: bool = False) -> dict
         return {"error": "failed to fetch market snapshot", "market": market}
 
     l2_enabled = bool(l2 or (config or {}).get("l2"))
-    sentiment = sentiment_future.result()
+    # Compute sentiment only after a usable snapshot; an early return must not
+    # leave a background worker holding the process-wide socket timeout guard.
+    sentiment = compute_sentiment(market)
     multiplier = sentiment["multiplier"]
 
     # An empty server-filtered page still reports every requested filter as applied.
@@ -494,7 +493,7 @@ def screen(market: str, top: int, config: dict | None, l2: bool = False) -> dict
         ]
     if snapshot.get("truncated"):
         scan_meta.setdefault("warnings", []).append(
-            f"scanned only the {len(rows)} largest stocks by market cap; raise market_cap_min to cover the rest"
+            "market-cap scan reached its row limit; raise market_cap_min to fully cover a narrower universe"
         )
     explicit = (config or {}).get("filters") or {}
     tencent_quotes = {}
